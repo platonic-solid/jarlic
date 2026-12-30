@@ -328,7 +328,7 @@ static int load_kernels(Engine* e, const char* dir) {
         say("SWAR products: %s", off ? "4 tokens a read (/data/garlic_lotes.txt)" : n8 ? "8 tokens a read, the rest 4"
                                                                                       : "4 tokens a read (kernels.bin)");
     }
-    if (e->cpu_embed) {
+    if (e->cpu_embed || e->llama) {   // (Jarlic: a llama model may carry q3i gate/up, e.g. 8B)
         e->k_mv3 = kernel(e, "matvec_q3i");
         e->k_mv38 = kernel(e, "matvec_q3i8");
         if (!e->k_mv3 || !e->k_mv38 || !e->k_copy) return -1;
