@@ -124,6 +124,22 @@ void ATTN_NAME(qk_rope_cache)(global float* qkv, global const float* q_norm, glo
         global schar* dst = (global schar*)vcache + ((ulong)lp * n_kv + kv) * HEAD_DIM;
         for (uint m = 0; m < EPT; m++) dst[j + 64 * m] = (schar)__builtin_rintf(vv[m] * inv);
         if (j == 0) V_SCALES(vcache, n_kv)[(ulong)lp * n_kv + kv] = mx / 127.0f;
+#elif defined(ATTN_V_NORM)
+        // Jarlic: weightless RMS norm of each v head before the cache (Gemma 4): v rsqrt(mean(v^2) + eps)
+        float vv[EPT], ss = 0.0f;
+        for (uint m = 0; m < EPT; m++) {
+            vv[m] = v[j + 64 * m];
+            ss += vv[m] * vv[m];
+        }
+        red[j] = ss;
+        BARRIER();
+        for (uint s = 32; s > 0; s >>= 1) {
+            if (j < s) red[j] += red[j + s];
+            BARRIER();
+        }
+        float r = rsq(red[0] / (float)HEAD_DIM + eps);
+        global half_t* dst = vcache + ((ulong)lp * n_kv + kv) * HEAD_DIM;
+        for (uint m = 0; m < EPT; m++) dst[j + 64 * m] = (half_t)(vv[m] * r);
 #else
         global half_t* dst = vcache + ((ulong)lp * n_kv + kv) * HEAD_DIM;
         for (uint m = 0; m < EPT; m++) dst[j + 64 * m] = (half_t)v[j + 64 * m];

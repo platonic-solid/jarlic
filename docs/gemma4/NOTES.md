@@ -105,12 +105,32 @@ architecture with E2B and 12B Unified, so the engine path serves the family.
    `<bos>` 2, `<eos>` 1). `tests/tokenizer_gemma_test.c` + `tests/gemma_tok_cases.txt`: 26 cases equal Hugging Face
    tokenizers' ids (added tokens off), every encoding decodes back through `tok_piece`, 4/16/100 KB texts round-trip
    (3.4 bytes a token), max respected; the PTOK test still passes.
-3. `shaders/gemma4.cl` (+ `pc/export_kernels_gemma4.py`): common.h + attn.h included twice (sliding HEAD_DIM 256
-   with a 512 ring + window mask; full HEAD_DIM 512 with p-RoPE baked into the rope table); new kernels:
-   q/k norm per head + v norm, GeGLU (and rows variant for prefill), PLE row lookup (q4row), ple gate/proj rows,
-   layer-scalar mul, logit softcap (for sampling), rmsnorm rows.
-   The 27B path already has sliding-window machinery (`attn_long.h`, `win_ring`, `win_layers` in engine_t27) to
-   look at for the ring mask.
+3. **done (decode kernels)** — `shaders/gemma4.cl` + `pc/export_kernels_gemma4.py` -> `chat/assets_gemma4/kernels.bin`
+   (27 kernels, 50 060 B of code, no spills):
+   - full layers: `#include "attn.h"` with HEAD_DIM 512, ROPE_DIM 512, `ATTN_NAME(x) g4f_##x` and the new
+     `ATTN_V_NORM` (attn.h's v branch: weightless RMS norm of each head, eps — used by Gemma); `g4f_qk_rope_cache`,
+     `g4f_attn_part`, `g4f_attn_combine` (LDS 47 KiB). qk_rope_cache does q_norm/k_norm (both weighted) and RoPE
+     from the table; the p-RoPE mask (cos 1 / sin 0 past 64 pairs) is baked into the CPU rope table.
+   - sliding layers (head_dim 256, ring WINDOW=512): `g4s_qkv_rope` (groups: n_heads q with q_norm+RoPE in place;
+     n_kv k with k_norm+RoPE into the ring k [n_kv][256][WINDOW]; n_kv v with v_norm into ring v
+     [WINDOW][n_kv][256]; **n_kv = 0 -> q only**, for the KV-sharing consumers), `g4s_attn_part` / `g4s_attn_combine`
+     (attn.h's flash-decoding over the blocks of the window; `lo = max(0, pos-511)`, first block `lo/64`, last
+     `pos/64`: **a window touches up to 9 aligned blocks** (G4S_MAXB = WINDOW/64 + 1), lanes before lo or past pos
+     masked; ring slot p % WINDOW, a 64-block never wraps).
+   - new small kernels: `embed_q4row` (PLE row, q4row -> float * scale), `ple_combine` (per slice of 256:
+     rmsnorm(ctx*scale, norm_w) + idn, * comb_scale), `gelu_mul` (GeGLU, also the PLE gate), `scale_f32`,
+     `rmsnorm_add` (x += rmsnorm(y)*w), `softcap` (30 tanh(x/30)).
+   - `tests/gemma4_attn_sw_test.py`: the sliding ring/window/block math in NumPy against plain attention — 152
+     positions across block and window boundaries match (worst error 5.6e-17).
+   - grids (engine): embed_q4i 1 group; scale_f32 ceil(n/256); embed_q4row 1; block_sums ceil((n/32)/256) (2 groups
+     for 10240/10752); matvec_q4i rows/64; ple_combine 42; g4s_qkv_rope / g4f_qk_rope_cache n_heads + 2 n_kv
+     (consumer: n_heads); attn_part nblocks * n_kv (sliding nblocks = pos/64 - max(0,pos-511)/64 + 1; full
+     nblocks = ceil((pos+1)/64)); attn_combine n_heads when nblocks > 1; gelu_mul ceil(n/256); rmsnorm_add 1;
+     softcap ceil(vocab/256). qkv scratch: q [n_heads][hd], k [n_kv][hd], v [n_kv][hd] contiguous (full: 6144
+     floats; sliding: 3072). sliding part buffer: n_heads * 9 * 258 * 4 = 74 KiB; full: n_heads * (MAX_SEQ/64) *
+     514 * 4 = 2.1 MiB at 8K.
+   - not yet: batched prefill rows (mm_q4i_rows can serve the same matrices; gelu_mul_rows, rmsnorm_rows from
+     prefill.h) — first engine version reads prompts token by token.
 4. Engine (`chat/engine.c`, `engine.h`, `engine_index.inc`): `e->gemma4`, `PMG4` parse, decode step branch (q/k/v
    norms → RoPE per type → producer/consumer cache → attention → sandwich norms → GeGLU → PLE residual →
    layer scalar), prefill branch (mm_q4i_rows for the same matrices + gelu_mul_rows + ple rows), logits softcap
