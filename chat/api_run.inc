@@ -486,7 +486,10 @@ static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think
     Sb sys;
     sb_init(&sys);
     if (has_tools) sb_str(&sys, "Environment: ipython\n");
-    sb_str(&sys, "Cutting Knowledge Date: December 2023\nToday Date: 30 Dec 2026\n\n");
+    char kdate[32], kline[96];
+    api_today_date(kdate, sizeof(kdate));
+    snprintf(kline, sizeof(kline), "Cutting Knowledge Date: December 2023\nToday Date: %s\n\n", kdate);
+    sb_str(&sys, kline);
     int m = pool[cr->messages].first;
     if (m >= 0) {
         Sb own;
@@ -739,6 +742,16 @@ static int api_turn(int n, int think, const ChatRequest* cr, Sb* forced, int* he
         api_ids[n++] = L3_HDR_END;
         n = encode_into(api_ids, n, API_IDS, "\n\n");
         *head = n;
+        // tool_choice required / named: the reply begins with the call itself (the JSON Llama 3.2 answers tools with)
+        if (cr->n_tools > 0 && (cr->tool_choice == TOOL_REQUIRED || cr->tool_choice == TOOL_NAMED)) {
+            sb_str(forced, "{\"name\": \"");
+            if (cr->tool_choice == TOOL_NAMED) {
+                sb_str(forced, cr->tool_name);
+                sb_str(forced, "\", \"parameters\": ");
+            }
+            if (forced->p && !forced->oom) n = encode_into(api_ids, n, API_IDS, forced->p);
+            else api_oom = 1;
+        }
         return n;
     }
     api_ids[n++] = IM_START;
@@ -1448,11 +1461,24 @@ static void api_job(ApiJob* job) {
                     in_call = 1;
                 }
             }
-            if (streamed && !in_call && pend.n && !(has_tools && eng.llama)) {
-                // with tools, spaces and line breaks at the end wait for what comes next: before a call they are left
-                // out, as from the content of a whole reply
-                size_t safe = has_tools ? api_trim_end(pend.p, api_tool_prefix(pend.p, pend.n)) : pend.n;
-                if (api_stream_piece(fd, id, model, created, &pend, safe, 0)) client_gone = 1;
+            if (streamed && !in_call && pend.n) {
+                if (has_tools && eng.llama) {
+                    // Jarlic: a Llama call is the reply itself, a JSON object: text that cannot begin one (blanks, then
+                    // '{' or <|python_tag|>) goes out as it comes; what could be a call waits for the parse at the end
+                    size_t k = 0;
+                    while (k < pend.n && (pend.p[k] == ' ' || pend.p[k] == '\n' || pend.p[k] == '\r' ||
+                                          pend.p[k] == '\t'))
+                        k++;
+                    size_t left = pend.n - k;
+                    int maybe = left == 0 || pend.p[k] == '{' ||
+                                !memcmp(pend.p + k, "<|python_tag|>", left < 14 ? left : 14);
+                    if (!maybe && api_stream_piece(fd, id, model, created, &pend, pend.n, 0)) client_gone = 1;
+                } else {
+                    // with tools, spaces and line breaks at the end wait for what comes next: before a call they are
+                    // left out, as from the content of a whole reply
+                    size_t safe = has_tools ? api_trim_end(pend.p, api_tool_prefix(pend.p, pend.n)) : pend.n;
+                    if (api_stream_piece(fd, id, model, created, &pend, safe, 0)) client_gone = 1;
+                }
             }
             if (produced == cr.max_tokens) break;
         }
@@ -1503,8 +1529,11 @@ static void api_job(ApiJob* job) {
     sb_init(&before);
     int n_calls = 0;
     if (has_tools && !strcmp(finish, "stop") && text.p && eng.llama) {   // Jarlic: Llama 3.2's JSON call
-        n_calls = api_parse_tool_calls_llama(text.p, text.n, &before, calls,
+        ChatRequest again;
+        pool = api_chat_parse_pool(job->body, job->body_len, &again, &err);   // (the tools it offered)
+        n_calls = api_parse_tool_calls_llama(pool, pool ? &again : NULL, text.p, text.n, calls,
                                              cr.parallel_tool_calls ? API_MAX_TOOL_CALLS : 1);
+        free(pool);
         for (int i = 0; i < n_calls; i++) snprintf(calls[i].id, sizeof(calls[i].id), "call_%s_%d", id + 9, i + 1);
     } else if (has_tools && !strcmp(finish, "stop") && text.p && strstr(text.p, "<tool_call>")) {
         // the tools' schemas say which arguments are not strings (without them, out of memory: all are text)

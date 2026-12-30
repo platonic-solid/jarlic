@@ -214,6 +214,10 @@ int api_parse_tool_calls(const JNode* pool, const ChatRequest* req, const char* 
                          ApiToolCall* calls, int max_calls);
 // Jarlic: a Llama 3.2 reply's tool call: a JSON object {"name": ..., "parameters": {...}} (its chat template's form).
 // The text before the object goes to content_out. Returns how many were read (0 or 1).
-int api_parse_tool_calls_llama(const char* text, size_t len, Sb* content_out, ApiToolCall* calls, int max_calls);
+// (pool, req: the request again, for the tools offered: a call must name one of them)
+int api_parse_tool_calls_llama(const JNode* pool, const ChatRequest* req, const char* text, size_t len,
+                               ApiToolCall* calls, int max_calls);
+// Jarlic: today's date as the Llama 3.x template writes it ("30 Dec 2026"), from the console's clock.
+void api_today_date(char* out, size_t size);
 
 #endif

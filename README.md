@@ -38,9 +38,9 @@ follow-up, and the console's own chat screen.
 
 | Piece | State |
 |---|---|
-| Unmodified garlic-llm build on Linux (Dell build host) | works — recipe in [`llama_port/README.md`](llama_port/README.md) |
+| Unmodified garlic-llm build on Linux (the build host) | works — recipe in [`llama_port/README.md`](llama_port/README.md) |
 | `pc/llama_ref.py` — NumPy yardstick (llama3 RoPE scaling, GQA, tied head, q4) | matches the PS4 token-for-token on the chat-template prompt |
-| `pc/convert_llama.py` — HF safetensors → q4i + **PML1** index | works (`--check` bit-compares every record with `quantize_q4`) |
+| `pc/convert_llama.py` — HF safetensors → q4i + **PML1** index | works (`--check` samples a few tensors (embed, layer 3's wqkv/wgu/wdown, final norm) against `quantize_q4`; for q3i gate/up it only checks the size) |
 | `shaders/llama.cl` + `pc/export_kernels_llama.py` | 18 kernels (`head_dim 128`, `rope 128`, `MAX_SEQ 4096`, `ATTN_NO_QK_NORM`) |
 | Engine: `PML1` index, llama3 RoPE table, 6-tensor layers in `step()` | works on console |
 | `build_chat.py --llama` → "Jarlic Llama test" (`PSAI00010`) | works; `/data/llama-3.2-3b-q4i.bin` |
@@ -69,8 +69,8 @@ spills at 5 waves a SIMD, and the attention q, k, v now run the load-ahead `w4_r
 
 | Clove | Path | State on console (base PS4, 13.02) |
 |---|---|---|
-| Qwen3.5-9B | upstream `PMQ5` | upstream, untouched |
-| Ternary Bonsai 2.5 27B | upstream `PMT5` | upstream, untouched |
+| Qwen3.5-9B | upstream `PMQ5` | upstream model; this branch rebuilds its kernels (`kernels.bin`, issues #62/#63) and renames the app **Jarlic** |
+| Ternary Bonsai 2.5 27B | upstream `PMT5` | upstream model and kernels; the app is renamed **Jarlic** |
 | **Llama 3.2 3B Instruct** | `PML1`, `chat/assets_llama/` (`--llama`) | **works**: 18 s load, 2183 of 4654 MiB, 4096 ctx, 53–57 tok/s; chat, template, tool calls + follow-up |
 | **Llama 3.2 1B Instruct** | `PML1`, `chat/assets_llama_1b/` (`--llama=1b`, PSAI00011) | **works**: 12 s load, 801 of 4654 MiB, 4096 ctx, ~125 tok/s; chat + template; tool calls fire (1B's arguments are sloppy) |
 | **Llama 3.1 8B Instruct** | `PML1`, `chat/assets_llama_8b/` (`--llama=8b`, PSAI00012) | **works**: 50 s load, 4385 of 4654 MiB, 4096 ctx, ~26 tok/s; chat + template + tool calls (q3i gate/up, untied head) |
@@ -90,9 +90,11 @@ python build_chat.py --llama=x                 # assets_llama_x, PSAI00011
 
 | Model | Path | State |
 |---|---|---|
-| Qwen3.5-9B, Ternary Bonsai 2.5 27B | upstream (`PMQ5` / `PMT5`) | works, untouched |
-| Llama 3.1 8B | `PML1` | planned: needs q3 gate/up (~4.05 GB) + quantized KV cache to fit ≈4.5 GiB GPU memory |
-| 1B / 4B / other shapes | `PML1` | planned: needs its own `shaders/llama.cl` defines (head_dim, MAX_SEQ) and index |
+| Qwen3.5-9B, Ternary Bonsai 2.5 27B | upstream (`PMQ5` / `PMT5`) | work on console (models upstream's; the 9B's kernels are rebuilt on this branch, UI renamed Jarlic) |
+| Llama 3.2 3B Instruct, 1B Instruct, 3.1 8B Instruct | `PML1` (`chat/assets_llama`, `_1b`, `_8b`) | work on console — see the cloves table above |
+| other Llama-family shapes | `PML1` | planned: their own `shaders/llama.cl` defines (head_dim, rope_dim, MAX_SEQ) and converted index |
+
+Llama tokenizers are Meta's, under the Llama Community Licences — see [`LLAMA-NOTICE.md`](LLAMA-NOTICE.md).
 
 ## Layout of Jarlic's additions
 
@@ -128,6 +130,14 @@ The 9B's kernel set (`pc/export_kernels_9b.py` → `chat/assets_9b/kernels*.bin`
 0.14.1's LLVM spills `swar_mv8_w4_r2_o5` (116 bytes of scratch, which `pc/gpu.py` refuses to export); 0.13.0
 reproduces the committed `kernels.bin` byte for byte. The app itself builds with 0.14.1 (see
 [`llama_port/README.md`](llama_port/README.md)).
+
+## Tests
+
+Host-side tests (no console needed; build lines are at the top of each file):
+`tests/api_run_test.c` (the API's jobs, prompt cache and Llama template/tool calls: `test_llama_calls`),
+`tests/swar_groups_test.c` (the 9B's SWAR dispatch), `tests/swar8_emu_test.py` (the 8-token SWAR kernels in
+`pc/gcn_emu.py`, sets per dispatch bit-identical), plus the emulator ajar tests (`tests/q27_emu_test.py`,
+`tests/tern_msad_emu_test.py`). Kernel builds: `pc/export_kernels_9b.py` (Zig 0.13.0, see Build).
 
 ## Licence
 

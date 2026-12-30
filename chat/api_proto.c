@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // ---- growing string -----------------------------------------------------------------------------------------------
 
@@ -1294,42 +1295,122 @@ int api_parse_tool_calls(const JNode* pool, const ChatRequest* req, const char* 
     return count;
 }
 
+
+void api_today_date(char* out, size_t size) {
+    static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    time_t t = time(NULL);
+    struct tm* tm = localtime(&t);
+    if (!tm || tm->tm_mon < 0 || tm->tm_mon > 11) snprintf(out, size, "1 Jan 1970");
+    else snprintf(out, size, "%d %.3s %d", tm->tm_mday, mon + 3 * tm->tm_mon, tm->tm_year + 1900);
+}
+
 // ---- Jarlic: Llama 3.2 tool calls --------------------------------------------------------------------------------
-// The reply itself is the call: {"name": "get_weather", "parameters": {"city": "Lima"}} (its chat template's format).
-int api_parse_tool_calls_llama(const char* text, size_t len, Sb* content_out, ApiToolCall* calls, int max_calls) {
-    if (!text || !len || max_calls < 1) return 0;
-    const char* end = text + len;
-    const char* b = memchr(text, '{', len);
-    if (!b) return 0;
-    const char* e = end;
-    while (e > b && (e[-1] == ' ' || e[-1] == '\n' || e[-1] == '\r' || e[-1] == '\t')) e--;
-    int root;
-    JNode* jpool = json_parse_grow(b, (size_t)(e - b), 256, &root);
-    int nm = jpool && jpool[root].type == J_OBJ ? json_get(jpool, root, "name") : -1;
-    if (nm < 0 || jpool[nm].type != J_STR) {
-        free(jpool);
-        return 0;
+// The reply itself is the call (its chat template's format): {"name": "get_weather", "parameters": {"city": "Lima"}},
+// after blanks and an optional <|python_tag|>. Only a reply that is nothing else than one or more such objects, each
+// naming a tool the request offered, is a call: ordinary text with a JSON object after it (or in it), or a name that
+// was not offered, stays text.
+static const char* l3_json_value_end(const char* s, const char* end) {
+    int depth = 0, in_str = 0;
+    for (const char* p = s; p < end; p++) {
+        char c = *p;
+        if (in_str) {
+            if (c == '\\' && p + 1 < end) p++;
+            else if (c == '"') in_str = 0;
+        } else if (c == '"') in_str = 1;
+        else if (c == '{' || c == '[') depth++;
+        else if (c == '}' || c == ']') {
+            if (--depth == 0) return p + 1;
+        }
     }
-    if (content_out) {
-        const char* ce = b;
-        while (ce > text && (ce[-1] == ' ' || ce[-1] == '\t' || ce[-1] == '\n' || ce[-1] == '\r')) ce--;
-        if (ce > text) sb_add(content_out, text, (size_t)(ce - text));
+    return NULL;
+}
+
+static int l3_blanks(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+// 1 if the request offered a tool with this name
+static int l3_tool_offered(const JNode* pool, const ChatRequest* req, const char* name, size_t nlen) {
+    if (!pool || !req || req->tools < 0) return 0;
+    for (int t = pool[req->tools].first; t >= 0; t = pool[t].next) {
+        int nm = named_function(pool, t);
+        if (nm >= 0 && pool[nm].slen == nlen && !memcmp(pool[nm].s, name, nlen)) return 1;
     }
-    ApiToolCall* tc = &calls[0];
+    return 0;
+}
+
+// One call from the JSON object at root of jpool (name already checked); 0, or -1 if it is not a call
+static int l3_add_call(const JNode* jpool, int root, ApiToolCall* tc) {
+    int nm = json_get(jpool, root, "name");
+    if (nm < 0 || jpool[nm].type != J_STR || jpool[nm].slen == 0) return -1;
     memset(tc, 0, sizeof(*tc));
     snprintf(tc->id, sizeof(tc->id), "call_1");
     Sb ns;
     sb_init(&ns);
     json_str_sb(jpool, nm, &ns);
     size_t nk = ns.n < sizeof(tc->name) - 1 ? ns.n : sizeof(tc->name) - 1;
-    if (ns.p) memcpy(tc->name, ns.p, nk);
-    tc->name[nk] = 0;
+    if (ns.p && !ns.oom) memcpy(tc->name, ns.p, nk);
+    tc->name[ns.p && !ns.oom ? nk : 0] = 0;
     sb_free(&ns);
     sb_init(&tc->arguments);
     int args = json_get(jpool, root, "parameters");
     if (args >= 0 && jpool[args].type == J_OBJ) json_write(jpool, args, &tc->arguments);
     else if (args >= 0 && jpool[args].type == J_STR) json_str_sb(jpool, args, &tc->arguments);
     else sb_str(&tc->arguments, "{}");
-    free(jpool);
-    return 1;
+    return tc->arguments.oom ? -1 : 0;
 }
+
+int api_parse_tool_calls_llama(const JNode* pool, const ChatRequest* req, const char* text, size_t len,
+                               ApiToolCall* calls, int max_calls) {
+    if (!text || !len || max_calls < 1) return 0;
+    const char* end = text + len;
+    const char* s = text;
+    while (s < end && l3_blanks(*s)) s++;
+    if (end - s >= 14 && !memcmp(s, "<|python_tag|>", 14)) {
+        s += 14;
+        while (s < end && l3_blanks(*s)) s++;
+    }
+    const char* te = end;
+    while (te > s && l3_blanks(te[-1])) te--;
+    if (s >= te || (*s != '{' && *s != '[')) return 0;
+    int count = 0, bad = 0;
+    if (*s == '[') {   // a list of calls: [ {...}, {...} ]
+        int root;
+        JNode* jpool = json_parse_grow(s, (size_t)(te - s), 256, &root);
+        if (!jpool || jpool[root].type != J_ARR) bad = 1;
+        for (int c = bad ? -1 : jpool[root].first; c >= 0 && count < max_calls; c = jpool ? jpool[c].next : -1) {
+            int nm = jpool[c].type == J_OBJ ? json_get(jpool, c, "name") : -1;
+            if (nm < 0 || jpool[nm].type != J_STR || !l3_tool_offered(pool, req, jpool[nm].s, jpool[nm].slen) ||
+                l3_add_call(jpool, c, &calls[count]))
+                bad = 1;
+            else
+                count++;
+        }
+        free(jpool);
+    } else {           // one object, or several one after another
+        const char* p = s;
+        while (p < te && count < max_calls && !bad) {
+            while (p < te && l3_blanks(*p)) p++;
+            if (p >= te) break;
+            const char* pe = *p == '{' ? l3_json_value_end(p, te) : NULL;
+            int root;
+            JNode* jpool = pe ? json_parse_grow(p, (size_t)(pe - p), 64, &root) : NULL;
+            int nm = jpool && jpool[root].type == J_OBJ ? json_get(jpool, root, "name") : -1;
+            if (nm < 0 || jpool[nm].type != J_STR || !l3_tool_offered(pool, req, jpool[nm].s, jpool[nm].slen) ||
+                l3_add_call(jpool, root, &calls[count]))
+                bad = 1;
+            else
+                count++;
+            free(jpool);
+            p = pe ? pe : te;
+        }
+        if (!bad && count < max_calls && p < te) {   // (something after the calls: not a reply that is only calls)
+            while (p < te && l3_blanks(*p)) p++;
+            if (p < te) bad = 1;
+        }
+    }
+    if (bad) {
+        for (int i = 0; i < count; i++) sb_free(&calls[i].arguments);
+        return 0;
+    }
+    return count;
+}
+

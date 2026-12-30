@@ -9,14 +9,14 @@ package staged on the console and weights in `/data`.
   `6b7dee7` ("Garlic LLM 1.23"), GPLv3. `LICENSE`, `CREDITS.md` and copyright notices kept as-is.
 - Renamed **Jarlic** (a jarred chopped garlic) — a modified version, see `NOTICE` at the repo root.
 - `upstream` remote = https://github.com/leonardo-alegria/garlic-llm (read-only reference);
-  `origin` = private repo https://github.com/platonic-solid/jarlic.
+  `origin` = https://github.com/platonic-solid/jarlic.
 - `main` mirrors upstream; work happens on `llama-port` so upstream can be merged back cheaply.
 
 ## Phase 0 — build + install pipeline (done 2026-12-30)
 
-Build host: **Dell** (asher-tower-server, `ssh dell`, Ubuntu 26.04 x86_64, i5-3450 4c, 15 GB RAM).
-The console is only reachable from **asherai** (`10.10.10.3`); the Dell cannot reach it directly
-(the console only ARPs its gateway) — hop files through asherai (`ssh 10.10.10.1` from the Dell).
+Build host: a Linux x86_64 machine (Ubuntu 26.04, 15 GB RAM) with the tools below; it compiled the app and
+built the packages. The console was reached from a machine on its local network (it only answered its gateway),
+and files were staged to it over GoldHEN's FTP server.
 
 What it took to build the unmodified repo on Linux (all of this is needed):
 
@@ -35,7 +35,7 @@ What it took to build the unmodified repo on Linux (all of this is needed):
    export `LD_LIBRARY_PATH=<dir>/usr/lib/x86_64-linux-gnu` for the build.
 5. `python3 build_chat.py --test` → `build/chat/IV0000-PSAI00009_00-PS4LOCALAICHAT09.pkg`
    (47.9 MB, "Garlic LLM test 9B", title `PSAI00009`, installs **beside** the real Garlic app).
-   Compile + link ≈ 17 s on the Dell.
+   Compile + link ≈ 17 s on the build host.
 
 Console notes (one-off findings, measured 2026-12-30):
 

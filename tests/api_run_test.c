@@ -3283,6 +3283,88 @@ static void test_logprobs_math(void) {
            sink > 0 ? "" : "");
 }
 
+// ---- Jarlic: the Llama 3.2 tool calls and their prompt --------------------------------------------------------------
+static const char* LL_TOOLS =
+    "{\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"}],\"tools\":["
+    "{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":"
+    "{\"city\":{\"type\":\"string\"}}}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}}"
+    "],\"tool_choice\":\"auto\"}";
+static void test_llama_calls(void) {
+    static ApiToolCall calls[API_MAX_TOOL_CALLS];
+    ChatRequest cr;
+    const char* err = NULL;
+    char d[32];
+    api_today_date(d, sizeof(d));
+    CHECK(strlen(d) >= 8 && strchr(d, ' ') != NULL);
+    JNode* pool = api_chat_parse_pool(LL_TOOLS, strlen(LL_TOOLS), &cr, &err);
+    CHECK(pool != NULL && cr.n_tools == 2);
+    if (!pool) return;
+#define LL_PARSE(t, m) api_parse_tool_calls_llama(pool, &cr, (t), strlen(t), calls, (m))
+    // the call itself
+    int n = LL_PARSE("{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Lima\"}}", API_MAX_TOOL_CALLS);
+    CHECK(n == 1 && !strcmp(calls[0].name, "get_weather") && calls[0].arguments.p &&
+          strstr(calls[0].arguments.p, "\"Lima\""));
+    api_free_tool_calls(calls, n);
+    // after <|python_tag|> and blanks: the template's form
+    n = LL_PARSE(" <|python_tag|> {\"name\": \"get_time\", \"parameters\": {}} \n", API_MAX_TOOL_CALLS);
+    CHECK(n == 1 && !strcmp(calls[0].name, "get_time") && calls[0].arguments.p &&
+          !strcmp(calls[0].arguments.p, "{}"));
+    api_free_tool_calls(calls, n);
+    // ordinary text with a JSON object after it or before it: not a call
+    CHECK(LL_PARSE("Here is a sample: {\"name\": \"get_weather\", \"parameters\": {}}", API_MAX_TOOL_CALLS) == 0);
+    CHECK(LL_PARSE("{\"name\": \"get_weather\", \"parameters\": {}} for you", API_MAX_TOOL_CALLS) == 0);
+    // a name the request did not offer: not a call
+    CHECK(LL_PARSE("{\"name\": \"Alice\", \"parameters\": {}}", API_MAX_TOOL_CALLS) == 0);
+    // two calls in one reply: one after the other, or as a list; parallel_tool_calls false keeps the first
+    n = LL_PARSE("{\"name\": \"get_weather\", \"parameters\": {\"city\": \"A\"}}\n{\"name\": \"get_time\", "
+                 "\"parameters\": {}}", API_MAX_TOOL_CALLS);
+    CHECK(n == 2 && !strcmp(calls[0].name, "get_weather") && !strcmp(calls[1].name, "get_time"));
+    api_free_tool_calls(calls, n);
+    n = LL_PARSE("[{\"name\":\"get_weather\",\"parameters\":{\"city\":\"A\"}},{\"name\":\"get_time\",\"parameters\":{}}]",
+                 API_MAX_TOOL_CALLS);
+    CHECK(n == 2 && !strcmp(calls[0].name, "get_weather") && !strcmp(calls[1].name, "get_time"));
+    api_free_tool_calls(calls, n);
+    n = LL_PARSE("{\"name\": \"get_weather\", \"parameters\": {}}\n{\"name\": \"get_time\", \"parameters\": {}}", 1);
+    CHECK(n == 1 && !strcmp(calls[0].name, "get_weather"));
+    api_free_tool_calls(calls, n);
+    // no parameters: {}
+    n = LL_PARSE("{\"name\": \"get_weather\"}", API_MAX_TOOL_CALLS);
+    CHECK(n == 1 && calls[0].arguments.p && !strcmp(calls[0].arguments.p, "{}"));
+    api_free_tool_calls(calls, n);
+#undef LL_PARSE
+    // the prompt: the tools' preamble, the date block, the system block
+    int think = 0, tool_turn = 0;
+    int len = api_prompt_llama(pool, &cr, &think, &tool_turn);
+    static char ptxt[16384];
+    size_t pn = 0;
+    for (int i = 0; i < len && i < API_IDS && pn + 1 < sizeof(ptxt); i++)
+        if (api_ids[i] < 256) ptxt[pn++] = (char)(api_ids[i] - 1);
+    ptxt[pn] = 0;
+    CHECK(len > 0 && think == -1 && tool_turn == 0);
+    CHECK(strstr(ptxt, "Environment: ipython\n") != NULL && strstr(ptxt, "Today Date: ") != NULL &&
+          strstr(ptxt, "{\"name\": function name, \"parameters\":") != NULL && strstr(ptxt, "get_weather") != NULL);
+    // tool_choice: the reply is made to begin with the call
+    eng.llama = 1;
+    Sb forced;
+    int head = 0;
+    cr.tool_choice = TOOL_NAMED;
+    snprintf(cr.tool_name, sizeof(cr.tool_name), "get_weather");
+    sb_init(&forced);
+    int m = api_turn(0, 0, &cr, &forced, &head);
+    CHECK(m == head + (int)strlen("{\"name\": \"get_weather\", \"parameters\": ") && forced.p &&
+          !strcmp(forced.p, "{\"name\": \"get_weather\", \"parameters\": "));
+    sb_free(&forced);
+    cr.tool_choice = TOOL_REQUIRED;
+    sb_init(&forced);
+    m = api_turn(0, 0, &cr, &forced, &head);
+    CHECK(m == head + (int)strlen("{\"name\": \"") && forced.p && !strcmp(forced.p, "{\"name\": \""));
+    sb_free(&forced);
+    cr.tool_choice = TOOL_AUTO;
+    eng.llama = 0;
+    free(pool);
+}
+
 int main(int argc, char** argv) {
 #ifndef GARLIC_27B
     if (argc > 1) snprintf(conv_prefix, sizeof(conv_prefix), "%s/api_run_test_conv", argv[1]);
@@ -3294,6 +3376,7 @@ int main(int argc, char** argv) {
 #endif
     api_park_disk = 0;   // (the tests before the files' own: as without the files; those turn them on, park_files)
     test_utf8();
+    test_llama_calls();
     for (spec_on = 0; spec_on <= 1; spec_on++) {
         test_completion();
         test_length();
