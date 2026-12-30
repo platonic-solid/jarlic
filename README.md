@@ -79,16 +79,19 @@ base PS4 (fw 13.02, full voice stack loaded):
 |---|---|---|
 | Qwen3.5-9B | upstream `PMQ5` | upstream model; this branch rebuilds its kernels (`kernels.bin`, issues #62/#63) and renames the app **Jarlic** |
 | Ternary Bonsai 2.5 27B | upstream `PMT5` | upstream model and kernels; the app is renamed **Jarlic** |
-| **Llama 3.2 3B Instruct** | `PML1`, `chat/assets_llama/` (`--llama`) | **works**: 18 s load, 2183 of 4654 MiB, 4096 ctx, 53–57 tok/s; chat, template, tool calls + follow-up |
-| **Llama 3.2 1B Instruct** | `PML1`, `chat/assets_llama_1b/` (`--llama=1b`, PSAI00011) | **works**: 12 s load, 801 of 4654 MiB, 4096 ctx, ~125 tok/s; chat + template; tool calls fire (1B's arguments are sloppy) |
-| **Llama 3.1 8B Instruct** | `PML1`, `chat/assets_llama_8b/` (`--llama=8b`, PSAI00012) | **works**: 50 s load, 4385 of 4654 MiB, 4096 ctx, ~26 tok/s; chat + template + tool calls (q3i gate/up, untied head) |
+| **Llama 3.2 3B Instruct** | `PML1`, `chat/assets_llama/` (`--llama`) | **works**: 18 s load, 2183 of 4654 MiB, **16384 ctx**, 53–57 tok/s; chat, template, tool calls + follow-up |
+| **Llama 3.2 1B Instruct** | `PML1`, `chat/assets_llama_1b/` (`--llama=1b`, PSAI00011) | **works**: 12 s load, 801 of 4654 MiB, **32768 ctx**, ~125 tok/s; chat + template; tool calls fire (1B's arguments are sloppy) |
+| **Llama 3.1 8B Instruct** | `PML1`, `chat/assets_llama_8b/` (`--llama=8b`, PSAI00012) | **works**: 50 s load, 4385 of 4654 MiB, 4096 ctx (memory-bound: fp16 KV is 128 KB/token and it uses 4446 of 4654 MiB), ~26 tok/s; chat + template + tool calls (q3i gate/up, untied head) |
 
 Adding a clove (same shape family, head_dim 64 or 128):
 
 ```bash
 python pc/convert_llama.py --model-dir=models/<hf dir> --out-dir=models/<name> \
-       --name llama-x.y-Nb-q4i [--max-seq=4096] --check
+       --name llama-x.y-Nb-q4i [--max-seq=16384] --check
 python pc/export_kernels_llama.py --head-dim=128 --rope-dim=128 --max-seq=4096 --out=chat/assets_llama_x   # from models/<name>/model.idx
+#   (the context: MAX_SEQ compiled into the kernels must equal the index's max_seq; --max-seq / --max-seq on
+#    convert_llama.py.  The 3B ships with 16384, the 1B with 32768; fp16 KV costs 2*n_kv*head_dim*2*32 bytes a token,
+#    so the 8B stays at 4096 until its cache gets smaller: int8 V or a 4-bit cache like Qwen's)
 cp models/<name>/model.idx chat/assets_llama_x/model.idx; cp chat/assets_llama/tokenizer.bin chat/assets_llama_x/
 python build_chat.py --llama=x                 # assets_llama_x, PSAI00011
 # upload: pc pkg via FTP to /data/pkg, weights to the path the index names (/data/<name>.bin)
