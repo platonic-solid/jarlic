@@ -31,23 +31,21 @@ def splash():
     n = getattr(im, "n_frames", 1)
     dur = int(im.info.get("duration", 100))
     frames = []
-    import numpy as np
-    for i in range(n):
-        im.seek(i)
-        a = np.asarray(im.convert("RGB")).astype(np.int16)
-        alpha = np.where(a.min(axis=2) > 236, 0, 255).astype(np.uint8)   # the near-white background -> transparent
-        frames.append(np.dstack([a.astype(np.uint8), alpha]).tobytes())
+    for i in range(n):   # the gif's own alpha channel (a transparent gif; an opaque one stays opaque)
+        im.seek(i); frames.append(im.convert("RGBA").tobytes())
     w, h = im.size
     out = b"PSPL" + struct.pack("<HHHH", w, h, n, dur) + b"".join(frames)
     (OUT / "splash.bin").write_bytes(out)
     print("splash.bin", len(out), w, h, n, dur)
 
 def sys():
-    logo = Image.open(D / "jarlic-logo.png").convert("RGBA")
-    bg = Image.new("RGB", (512, 512), (11, 28, 58)); bg.paste(logo.resize((512, 512), Image.LANCZOS), (0, 0), logo.resize((512, 512), Image.LANCZOS))
+    llm = D / "jarlic-logo-llm.png"   # the square logo + the "Jarlic LLM" wordmark (white on transparent)
+    logo = Image.open(llm if llm.exists() else D / "jarlic-logo.png").convert("RGBA")
+    ic = logo.resize((512, 512), Image.LANCZOS)
+    bg = Image.new("RGB", (512, 512), (11, 28, 58)); bg.paste(ic, (0, 0), ic)
     bg.save(SYS / "icon0.png")
     p1 = Image.new("RGB", (1920, 1080), (11, 28, 58))
-    s = logo.resize((760, 760), Image.LANCZOS); p1.paste(s, ((1920 - 760) // 2, (1080 - 760) // 2), s)
+    s = logo.resize((820, 820), Image.LANCZOS); p1.paste(s, ((1920 - 820) // 2, (1080 - 820) // 2), s)
     p1.save(SYS / "pic1.png")
     print("icon0.png, pic1.png")
 
