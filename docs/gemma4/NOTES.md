@@ -131,12 +131,49 @@ architecture with E2B and 12B Unified, so the engine path serves the family.
      514 * 4 = 2.1 MiB at 8K.
    - not yet: batched prefill rows (mm_q4i_rows can serve the same matrices; gelu_mul_rows, rmsnorm_rows from
      prefill.h) — first engine version reads prompts token by token.
-4. Engine (`chat/engine.c`, `engine.h`, `engine_index.inc`): `e->gemma4`, `PMG4` parse, decode step branch (q/k/v
-   norms → RoPE per type → producer/consumer cache → attention → sandwich norms → GeGLU → PLE residual →
-   layer scalar), prefill branch (mm_q4i_rows for the same matrices + gelu_mul_rows + ple rows), logits softcap
-   before sample; KV layout: 20 sliding rings (512) + 4 full caches (max_seq); consumers nothing.
-5. Chat template + API: `<bos><|turn>user\n...<turn|>\n<|turn>model\n`; no thinking unless turned on
-   (`<|think|>` in a system turn, `<|channel>thought\n...<channel|>`); tools `<|tool_call>call:NAME{k:v,...}<tool_call|>`
-   with `<|"|>` quoting, responses `<|tool_response>...<tool_response|>`; report "Gemma-4-E4B".
-6. Build: `build_chat.py --gemma4` → `chat/assets_gemma4`, title "Jarlic Gemma test", pkg PSAI00013; staged file
-   `/data/gemma-4-e4b-q4i.bin`.
+4. **done** — Engine (`engine.h`, `engine_index.inc`, `engine.c`): `e->gemma4`; PMG4 parsed (16-word extension, 5
+   global records + 17/14 a layer); `e->head_dim` = 512 for the shared buffers (e->attn, e->qkv, part), `g4_hd_s`
+   256 for sliding; two CPU-built rope tables (`g4_rope_s` [max_seq][256] θ10k, `g4_rope_f` [max_seq][512] θ1e6
+   with the p-RoPE mask: cos 1 / sin 0 past 64 pairs); caches: 20 sliding rings (window 512; k [n_kv][256][512],
+   v [512][n_kv][256]) + 4 full caches [n_kv][512][max_seq], the 18 consumers have none and read the producer's
+   (22 sliding, 23 full); PLE buffers; `g4_lscale[42]` read from the file. `gemma4_step` (called from `step()`):
+   embed_q4i → * embed_scale; embed_q4row (PLE) + per_layer_model_proj → ple_combine; per layer: rmsnorm, q/k/v
+   matvecs, g4s_qkv_rope / g4f_qk_rope_cache (n_kv = 0 for consumers: q only), g4s/g4f attn_part (+ combine when
+   >1 block), o, rmsnorm_add, GeGLU (gelu_mul), down, rmsnorm_add, PLE: inp_gate → gelu_mul with the ple slice →
+   proj → rmsnorm_add(post_norm) → scale_f32(layer_scale); final norm, matvec embed (tied head), softcap 30,
+   sample. Prompt is read token by token (no batched prefill yet: `e->pf = 0`).
+5. **done** — Chat (`main.c`): system_ids = `<bos>` [ `<|turn>system\n` trimmed text `<turn|>\n`] (set_prompt 2:
+   bos only); start_turn: [if need_close: `<turn|>\n`] `<|turn>user\n{text}<turn|>\n<|turn>model\n`; no thinking;
+   REPLY_END = `<turn|>` 106 or `<eos>` 1 (already via eos/eos2); MODEL_NAME "Gemma-4-E4B".
+   API (`api_run.inc`, `api_proto.c`): `api_prompt_gemma4` — the template with system/developer, user, model,
+   tool declarations (`<|tool>` declaration:NAME{description:<|"|>..<|"|>,parameters:{properties:{..},required:[..],
+   type:<|"|>OBJECT<|"|>}} `<tool|>`), model tool_calls (`<|tool_call>call:NAME{k:v,...}<tool_call|>`, keys bare,
+   quotes as id 52), tool responses (`<|tool_response>response:NAME{value:<|"|>content<|"|>}<tool_response|>`, name
+   from the call's id) inside the model turn, no `<turn|>` at the end of tool results and `api_g4_open` makes
+   `api_turn_gemma4` add no `<|turn>model\n` then (also no header after a trailing call: it adds `<|tool_response>`
+   to prompt the answer); tool_choice required/named forces `<|tool_call>call:NAME{`. Tool-call markers 48/49 go
+   into the reply text; `api_parse_tool_calls_gemma` turns `<|tool_call>call:NAME{...}<tool_call|>` into
+   ApiToolCall (strings `<|"|>..<|"|>`, objects with bare keys, arrays, numbers/true/false/null), text before the
+   first call = content, only offered names, trailing blanks only. No thinking channel. Tool schemas are emitted in
+   source order (the template's dictsort is not done).
+   Tests: `tests/api_run_test.c` — test_gemma4_prompt (user only, system trimmed, tools declaration, call+response
+   flow + api_turn, forced call), test_gemma4_calls (parse: strings with commas/braces inside, objects, arrays,
+   numbers/null, two calls, text before, unoffered/cut/trailing text rejected, parallel_tool_calls false):
+   2903 checks, 0 failed. `tests/load_index_test.c` updated for PML1/PML4 rec0 & per-layer counts (38 checks, 0).
+6. **done** — `build_chat.py --gemma4` → `build/chat/IV0000-PSAI00013_00-PS4LOCALAICHAT13.pkg` ("Jarlic Gemma
+   test", 77.5 MB; assets = chat/assets + assets_gemma4's kernels.bin, model.idx, tokenizer.bin). Staged on the
+   console: `/data/pkg/Jarlic-Gemma-test.pkg`, `/data/gemma-4-e4b-q4i.bin` (4 199 881 216 B).
+
+## First console run — what to look for
+
+- `kernels.bin` 27 kernels; `Gemma 4: 42 layers; sliding window 512 (ring cache), full 24 at context 8192; KV
+  sharing from layer 24 (producers 22 sliding, 23 full); head dims 256 sliding / 512 full; PLE 256` then
+  `language model ready; GPU memory used ~4200 of ~4654 MiB`.
+- Chat: short question → expected answer like the reference ("The capital of France is **Paris**."). Prompt is read
+  token by token: count ~? s for a short question; measure tokens/s for the reply.
+- API: `POST /v1/chat/completions` without and with tools; `model` reported as "Gemma-4-E4B".
+- If it does not start: `prefill`/step bugs show as garbage text or an engine error in `/data/ps4ai_log` (log name is
+  the default; check main.c LOG_NAME for non-27B builds).
+- Known gaps: no batched prefill (slow prompts; next: mm_q4i_rows + gelu_mul_rows/rmsnorm_rows), no state copies
+  (engine_state_size 0 → system prompt re-read every new chat, API re-reads the whole prompt), no voice (no TTS
+  kernels), tool schemas not sorted, no `<channel>` thinking.

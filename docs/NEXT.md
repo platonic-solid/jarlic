@@ -57,9 +57,12 @@ Build the C ones with `zig cc` (Linux) - see each file's header. `pc/export_kern
    E2B and 12B Unified. **Read `docs/gemma4/NOTES.md`**: architecture (hybrid sliding-512 / full layers with
    different head dims, p-RoPE, q/k/v norms, KV sharing, PLE tables, GeGLU, softcap), GGUF tensor map,
    budget, and what is done: `pc/gemma4_ref.py` (NumPy reference, answered "The capital of France is **Paris**."),
-   `pc/budget_gemma4.py`, `pc/convert_gemma4.py` (PMG4 index + 4005 MiB weights, verified; built on Dell:
-   `models/gemma-4-e4b/`, `chat/assets_gemma4/model.idx`, bf16 GGUF at `~/garlic/models/gemma4/`). Next: tokenizer
-   Gemma mode + export, `shaders/gemma4.cl`, engine path (`e->gemma4`), template/API, `build_chat.py --gemma4`.
+   `pc/budget_gemma4.py`, `pc/convert_gemma4.py` (PMG4 index + 4005 MiB weights, verified).
+   **Ready to run on the console** (f2e8076): tokenizer (PTKG + Gemma mode, tests), `shaders/gemma4.cl` (27
+   kernels), engine path `e->gemma4`/`gemma4_step`, chat + API templates incl. Gemma tool calls, `build_chat.py
+   --gemma4` → "Jarlic Gemma test" (PSAI00013); staged on the console: `/data/pkg/Jarlic-Gemma-test.pkg`,
+   `/data/gemma-4-e4b-q4i.bin`. First run: install the pkg, launch; see `docs/gemma4/NOTES.md` (first-run list,
+   known gaps: no batched prefill, no state copies, no voice).
 
    Earlier options, for reference:
    - Qwen3.5-9B (upstream, complete: 64K ctx via TurboQuant 4-bit cache, MTP speculative decode 41-49 tok/s, tools,
