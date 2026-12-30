@@ -79,6 +79,8 @@ void api_trim(Sb* text);
 void json_write(const JNode* pool, int node, Sb* out);
 // The same with a space after each ',' and ':', as the chat template writes the tools.
 void json_write_spaced(const JNode* pool, int node, Sb* out);
+// Jarlic: JSON with 4-space indentation, as Jinja's tojson(indent=4) writes it (Llama 3.2's tools).
+void json_write_pretty(const JNode* pool, int node, Sb* out);
 
 // ---- tool calls ---------------------------------------------------------------------------------------------------
 // Qwen3.5 calls a tool by writing <tool_call><function=name><parameter=key>value</parameter>...</function></tool_call>

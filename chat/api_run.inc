@@ -515,7 +515,7 @@ static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think
                     "arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, "
                     "\"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n");
         for (int c = pool[cr->tools].first; c >= 0; c = pool[c].next) {
-            json_write_spaced(pool, c, &tb);
+            json_write_pretty(pool, c, &tb);   // (tojson(indent=4), as the template writes them)
             sb_str(&tb, "\n\n");
         }
         if (tb.oom) {

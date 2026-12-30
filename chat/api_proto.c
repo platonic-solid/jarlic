@@ -508,6 +508,35 @@ static void json_out(const JNode* pool, int node, Sb* out, int spaced) {
 
 void json_write(const JNode* pool, int node, Sb* out) { json_out(pool, node, out, 0); }
 
+// Jarlic: JSON with 4-space indentation, as Jinja's tojson(indent=4) writes it (Llama 3.2's tools in the prompt)
+static void json_out_pretty(const JNode* pool, int node, Sb* out, int depth) {
+    const JNode* d = &pool[node];
+    if (d->type != J_ARR && d->type != J_OBJ) {
+        json_out(pool, node, out, 1);
+        return;
+    }
+    if (d->first < 0) {
+        sb_add(out, d->type == J_ARR ? "[]" : "{}", 2);
+        return;
+    }
+    sb_add(out, d->type == J_ARR ? "[\n" : "{\n", 2);
+    for (int c = d->first; c >= 0; c = pool[c].next) {
+        for (int i = 0; i < depth + 4; i++) sb_add(out, " ", 1);
+        if (d->type == J_OBJ) {
+            sb_add(out, "\"", 1);
+            sb_add(out, pool[c].key, pool[c].klen);
+            sb_str(out, "\": ");
+        }
+        json_out_pretty(pool, c, out, depth + 4);
+        if (pool[c].next >= 0) sb_add(out, ",", 1);
+        sb_add(out, "\n", 1);
+    }
+    for (int i = 0; i < depth; i++) sb_add(out, " ", 1);
+    sb_add(out, d->type == J_ARR ? "]" : "}", 1);
+}
+
+void json_write_pretty(const JNode* pool, int node, Sb* out) { json_out_pretty(pool, node, out, 0); }
+
 void json_write_spaced(const JNode* pool, int node, Sb* out) { json_out(pool, node, out, 1); }
 
 void api_free_tool_calls(ApiToolCall* calls, int n) {
