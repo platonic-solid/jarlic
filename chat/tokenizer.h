@@ -17,6 +17,12 @@ typedef struct {
     uint32_t* slot;              // merge hash: rank + 1 of the merge there, 0 = empty
     uint32_t mask;
     int num3;                    // Jarlic: Llama 3's pre-tokenizer rule \p{N}{1,3} (digits in runs of up to 3) instead of Qwen's \p{N}
+    // Jarlic: Gemma 4 tokenizer (file magic "PTKG", pc/export_tokenizer_gemma.py): spaces become U+2581, BPE merges
+    // run over the whole text from codepoint symbols (byte fallback with the <0xXX> tokens), no pre-token regex.
+    int gemma;
+    uint64_t* cmap_key;          // codepoint -> token id: key = len << 32 | the bytes little endian (0: empty)
+    uint32_t* cmap_val;
+    uint32_t cmap_mask;
 } Tokenizer;
 
 // raw bytes, length and special flag of token i (i < n_vocab)
@@ -25,7 +31,9 @@ static inline int tok_len(const Tokenizer* t, uint32_t i) {
     const uint8_t* p = t->data + t->raw_off[i];
     return p[-2] | p[-1] << 8;
 }
-static inline int tok_special(const Tokenizer* t, uint32_t i) { return t->data[t->raw_off[i] - 3]; }
+static inline int tok_special(const Tokenizer* t, uint32_t i) { return t->data[t->raw_off[i] - 3] & 1; }
+// Gemma: a byte token (<0xXX>); its raw bytes are the single byte it stands for
+static inline int tok_byte(const Tokenizer* t, uint32_t i) { return (t->data[t->raw_off[i] - 3] >> 1) & 1; }
 
 // data must stay alive while the tokenizer is used; returns 0 on success (-3: no memory)
 int tok_load(Tokenizer* t, const uint8_t* data, size_t size);

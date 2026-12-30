@@ -15,9 +15,12 @@
 
 static uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
+static int build_cmap(Tokenizer* t);   // (Gemma 4: the codepoint -> id table, below)
+
 int tok_load(Tokenizer* t, const uint8_t* data, size_t size) {
-    if (size < 12 + 1024 || memcmp(data, "PTOK", 4)) return -1;
+    if (size < 12 + 1024 || (memcmp(data, "PTOK", 4) && memcmp(data, "PTKG", 4))) return -1;
     memset(t, 0, sizeof(*t));
+    t->gemma = !memcmp(data, "PTKG", 4);
     t->n_vocab = rd32(data + 4);
     t->n_merges = rd32(data + 8);
     t->data = data;
@@ -43,6 +46,54 @@ int tok_load(Tokenizer* t, const uint8_t* data, size_t size) {
         uint32_t h = (uint32_t)(key * 0x9E3779B97F4A7C15ull >> 40) & t->mask, s;
         while ((s = t->slot[h]) && memcmp(p + (size_t)(s - 1) * 12, m, 8)) h = (h + 1) & t->mask;
         if (!s) t->slot[h] = r + 1;
+    }
+    if (t->gemma && build_cmap(t)) return -2;
+    return 0;
+}
+
+// ---- Gemma 4: codepoint -> id table (pc/export_tokenizer_gemma.py) ---------------------------------------------
+// The tokens' bytes are their display form: a space stands for U+2581 (▁). A token that is exactly one codepoint
+// (or " ", i.e. ▁) is a starting symbol of the BPE; the <0xXX> byte tokens (flag bit 1) are the byte fallback.
+static int single_cp(const uint8_t* b, int n) {
+    if (n == 1) return b[0] < 0x80;
+    int l = (b[0] >> 5) == 6 ? 2 : (b[0] >> 4) == 14 ? 3 : (b[0] >> 3) == 30 ? 4 : 0;
+    if (l != n) return 0;
+    for (int j = 1; j < n; j++)
+        if ((b[j] & 0xC0) != 0x80) return 0;
+    return 1;
+}
+
+// key of a starting symbol: len << 32 | the bytes little endian (▁ for ' '); 0 if the token is not one codepoint
+static uint64_t cp_key(const Tokenizer* t, uint32_t i) {
+    if (tok_special(t, i) || tok_byte(t, i)) return 0;
+    const uint8_t* b = tok_raw(t, i);
+    int n = tok_len(t, i);
+    if (n == 1 && b[0] == ' ') return (uint64_t)3 << 32 | 0x8196E2u;   // E2 96 81 = U+2581
+    if (n > 4 || !single_cp(b, n)) return 0;
+    uint64_t k = (uint64_t)n << 32;
+    for (int j = 0; j < n; j++) k |= (uint64_t)b[j] << (8 * j);
+    return k;
+}
+
+static uint32_t cmap_hash(uint64_t key, uint32_t mask) {
+    return (uint32_t)(key * 0x9E3779B97F4A7C15ull >> 40) & mask;
+}
+
+static int build_cmap(Tokenizer* t) {
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < t->n_vocab; i++) cnt += cp_key(t, i) != 0;
+    uint32_t cap = 16;
+    while (cap < cnt * 2) cap <<= 1;
+    t->cmap_mask = cap - 1;
+    t->cmap_key = calloc(cap, sizeof(uint64_t));
+    t->cmap_val = malloc(cap * sizeof(uint32_t));
+    if (!t->cmap_key || !t->cmap_val) return -3;
+    for (uint32_t i = 0; i < t->n_vocab; i++) {
+        uint64_t key = cp_key(t, i);
+        if (!key) continue;
+        uint32_t h = cmap_hash(key, t->cmap_mask);
+        while (t->cmap_key[h] && t->cmap_key[h] != key) h = (h + 1) & t->cmap_mask;
+        if (!t->cmap_key[h]) t->cmap_key[h] = key, t->cmap_val[h] = i;   // (first token wins)
     }
     return 0;
 }
@@ -325,9 +376,88 @@ static int bpe_long(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, 
     return count;
 }
 
+// ---- Gemma 4 encoding ------------------------------------------------------------------------------------------
+// Space -> U+2581; every codepoint is its token from cmap if it has one, else its bytes through byte_id (byte
+// fallback); then the symbols are merged pairwise by merge rank over the whole text (a heap of the pairs, as
+// bpe_heap). Display bytes of a token already read as text (▁ -> space), so decoding is copying tok_piece's bytes.
+static int gemma_symbols(const Tokenizer* t, const uint8_t* s, int n, uint32_t* id, int cap) {
+    int k = 0;
+    for (int i = 0; i < n && k < cap;) {
+        uint8_t cp[4];
+        int l;
+        if (s[i] == ' ') {
+            cp[0] = 0xE2, cp[1] = 0x96, cp[2] = 0x81, l = 3, i++;
+        } else {
+            uint8_t c = s[i];
+            int l0 = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+            if (l0 == 0 || i + l0 > n) l0 = 0;
+            for (int j = 1; l0 && j < l0; j++)
+                if ((s[i + j] & 0xC0) != 0x80) l0 = 0;
+            if (!l0) {
+                id[k++] = t->byte_id[s[i++]];
+                continue;
+            }
+            memcpy(cp, s + i, (size_t)l0);
+            l = l0, i += l;
+        }
+        uint64_t key = (uint64_t)l << 32;
+        for (int j = 0; j < l; j++) key |= (uint64_t)cp[j] << (8 * j);
+        uint32_t h, tid = 0;
+        int found = 0;
+        for (h = cmap_hash(key, t->cmap_mask); t->cmap_key[h]; h = (h + 1) & t->cmap_mask)
+            if (t->cmap_key[h] == key) {
+                tid = t->cmap_val[h], found = 1;
+                break;
+            }
+        if (found) {
+            id[k++] = tid;
+        } else {
+            for (int j = 0; j < l && k < cap; j++) id[k++] = t->byte_id[cp[j]];
+        }
+    }
+    return k;
+}
+
+static int encode_gemma(const Tokenizer* t, const uint8_t* s, int n, uint32_t* out, int max) {
+    if (n <= 0 || max <= 0) return 0;
+    uint32_t* id = malloc((size_t)n * 4 + 64);
+    if (!id) return gemma_symbols(t, s, n, out, max);   // (no memory: no merges)
+    int k = gemma_symbols(t, s, n, id, n);
+    void* mem = malloc((size_t)n * 32 + 64);   // next n, prev n, heap 3n pairs of 8 bytes
+    if (mem && k > 1) {
+        int32_t* next = mem, *prev = next + n;
+        BpePair* heap = (BpePair*)(prev + n);
+        int hn = 0;
+        for (int i = 0; i < k; i++) next[i] = i + 1 < k ? i + 1 : -1, prev[i] = i - 1;
+        for (int i = 0; i + 1 < k; i++) push_pair(t, id, next, heap, &hn, i);
+        while (hn) {
+            BpePair top = heap_pop(heap, &hn);
+            int p = top.pos, q = next[p];
+            uint32_t m;
+            if (id[p] == BPE_DEAD || q < 0 || find_merge(t, id[p], id[q], &m) != (int)top.rank) continue;
+            id[p] = m, id[q] = BPE_DEAD;
+            next[p] = next[q];
+            if (next[p] >= 0) prev[next[p]] = p;
+            if (prev[p] >= 0) push_pair(t, id, next, heap, &hn, prev[p]);
+            if (next[p] >= 0) push_pair(t, id, next, heap, &hn, p);
+        }
+        int c = 0;
+        for (int p = 0; p >= 0 && c < max; p = next[p]) out[c++] = id[p];
+        free(mem);
+        free(id);
+        return c;
+    }
+    free(mem);
+    if (k > max) k = max;
+    memcpy(out, id, (size_t)k * sizeof(uint32_t));
+    free(id);
+    return k;
+}
+
 int tok_encode(const Tokenizer* t, const char* utf8, uint32_t* out, int max) {
     const uint8_t* s = (const uint8_t*)utf8;
     int n = (int)strlen(utf8), i = 0, count = 0;
+    if (t->gemma) return encode_gemma(t, s, n, out, max);
     while (i < n && count < max) {
         int l = pretoken(t, s, n, i);
         if (l <= 512) count += bpe(t, s + i, l, out + count, max - count);

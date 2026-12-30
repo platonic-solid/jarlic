@@ -94,9 +94,17 @@ architecture with E2B and 12B Unified, so the engine path serves the family.
    a token, one lookup per token), norms/scale f32 (fmt 0). Layout draft: embed, final_norm, ple_table, ple_proj,
    ple_norm; then per layer: 5 norms + layer_scale (f32), q, q_norm, o, ffn(gate, up, down), inp_gate, proj; plus
    k, k_norm, v only on non-consumer layers.
-2. `pc/export_tokenizer_gemma.py` + Gemma mode in `chat/tokenizer.c`: space → `▁`, BPE over the whole text with
-   byte fallback (`<0xXX>` = ids 238..493), no Qwen/Llama pre-token regex; same PTOK container (262144 vocab,
-   514653 merges → hash table ~4 MB).
+2. **done** — `pc/export_tokenizer_gemma.py` writes `chat/assets_gemma4/tokenizer.bin` (9.0 MB, magic `PTKG`,
+   same container as PTOK: 262 144 tokens, 514 653 merges; token bytes are the display form, ▁ written as a space;
+   flag bit 1 marks the 256 `<0xXX>` byte tokens, bit 0 special = the 24 added_tokens). `chat/tokenizer.c` Gemma
+   mode: `tok_load` accepts `PTKG` and builds a codepoint → id table (19 227 single-codepoint tokens → 65 536
+   slots, 768 KiB); `encode_gemma` normalizes space → ▁, looks each codepoint up (else byte fallback), then merges
+   the symbols by rank with a heap over the whole text (no pre-token regex). Special tokens are not matched in
+   text: the templates push their ids (`<|turn>` 105, `<turn|>` 106, `<|channel>` 100, `<channel|>` 101,
+   `<|tool_call>` 48, `<tool_call|>` 49, `<|tool_response>` 50, `<tool_response|>` 51, `<|"|>` 52, `<|think|>` 98,
+   `<bos>` 2, `<eos>` 1). `tests/tokenizer_gemma_test.c` + `tests/gemma_tok_cases.txt`: 26 cases equal Hugging Face
+   tokenizers' ids (added tokens off), every encoding decodes back through `tok_piece`, 4/16/100 KB texts round-trip
+   (3.4 bytes a token), max respected; the PTOK test still passes.
 3. `shaders/gemma4.cl` (+ `pc/export_kernels_gemma4.py`): common.h + attn.h included twice (sliding HEAD_DIM 256
    with a 512 ring + window mask; full HEAD_DIM 512 with p-RoPE baked into the rope table); new kernels:
    q/k norm per head + v norm, GeGLU (and rows variant for prefill), PLE row lookup (q4row), ple gate/proj rows,
