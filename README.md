@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/jarlic/jarlic-logo-llama.png" alt="Jarlic LLM" width="260" />
+  <img src="docs/jarlic/jarlic-logo-llm.png" alt="Jarlic LLM" width="260" />
 </p>
 
 <h1 align="center">Jarlic</h1>
