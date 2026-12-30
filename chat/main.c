@@ -53,7 +53,8 @@
 #define L3_EOT 128009u      // <|eot_id|>
 #define REPLY_END(t) (eng.llama ? ((t) == L3_EOT || (t) == L3_EOM || (t) == eng.eos || (t) == eng.eos2) \
                                 : ((t) == IM_END || (t) == eng.eos2))
-#define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" : eng.llama ? "Llama-3.2-3B" \
+#define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" \
+                    : eng.llama ? (eng.hidden >= 3072 ? "Llama-3.2-3B" : "Llama-3.2-1B") \
                     : eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") : "Qwen3-4B")
 // The model in use: the built-in one, or a folder of the models folder (model_choose), whose name is then the model's
 // name on the screen and in the API

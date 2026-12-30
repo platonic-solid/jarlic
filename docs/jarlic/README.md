@@ -62,12 +62,31 @@ follow-up, and the console's own chat screen.
 | Weights | q4i (`pc/q4.py`: tiles of 64 rows, fp16 scales / 32) for all matrices; f32 norms |
 | KV cache | fp16, `[n_kv][head_dim][max_seq]` for k and `[max_seq][n_kv][head_dim]` for v (the legacy layout) |
 
+## The cloves (models in this tree)
+
+| Clove | Path | State on console (base PS4, 13.02) |
+|---|---|---|
+| Qwen3.5-9B | upstream `PMQ5` | upstream, untouched |
+| Ternary Bonsai 2.5 27B | upstream `PMT5` | upstream, untouched |
+| **Llama 3.2 3B Instruct** | `PML1`, `chat/assets_llama/` (`--llama`) | **works**: 18 s load, 2183 of 4654 MiB, 4096 ctx, 53–57 tok/s; chat, template, tool calls + follow-up |
+| **Llama 3.2 1B Instruct** | `PML1`, `chat/assets_llama_1b/` (`--llama=1b`, PSAI00011) | **works**: 12 s load, 801 of 4654 MiB, 4096 ctx, ~125 tok/s; chat + template; tool calls fire (1B's arguments are sloppy) |
+
+Adding a clove (same shape family, head_dim 64 or 128):
+
+```bash
+python pc/convert_llama.py --model-dir=models/<hf dir> --out-dir=models/<name> \
+       --name llama-x.y-Nb-q4i [--max-seq=4096] --check
+python pc/export_kernels_llama.py --head-dim=128 --rope-dim=128 --max-seq=4096 --out=chat/assets_llama_x   # from models/<name>/model.idx
+cp models/<name>/model.idx chat/assets_llama_x/model.idx; cp chat/assets_llama/tokenizer.bin chat/assets_llama_x/
+python build_chat.py --llama=x                 # assets_llama_x, PSAI00011
+# upload: pc pkg via FTP to /data/pkg, weights to the path the index names (/data/<name>.bin)
+```
+
 ## Supported models
 
 | Model | Path | State |
 |---|---|---|
 | Qwen3.5-9B, Ternary Bonsai 2.5 27B | upstream (`PMQ5` / `PMT5`) | works, untouched |
-| **Llama 3.2 3B** (28 layers, hidden 3072, 24/8 heads, head_dim 128, vocab 128256, tied) | `PML1` | converter + ref + kernels + engine index done; on-console test pending |
 | Llama 3.1 8B | `PML1` | planned: needs q3 gate/up (~4.05 GB) + quantized KV cache to fit ≈4.5 GiB GPU memory |
 | 1B / 4B / other shapes | `PML1` | planned: needs its own `shaders/llama.cl` defines (head_dim, MAX_SEQ) and index |
 
