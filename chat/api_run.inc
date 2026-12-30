@@ -437,6 +437,7 @@ static void api_role(char* role) {
 #define L3_HDR 128006u      // <|start_header_id|>
 #define L3_HDR_END 128007u  // <|end_header_id|>
 #define L3_EOT 128009u      // <|eot_id|>
+#define L3_EOM 128008u      // <|eom_id|>: the end of a Llama 3.x tool-call message
 
 static int api_l3_header(uint32_t* ids, int n, int cap, const char* role) {
     if (n < cap) ids[n++] = L3_HDR;
@@ -1387,7 +1388,7 @@ static void api_job(ApiJob* job) {
                 if (streamed && api_stream_piece(fd, id, model, created, &rpend, rpend.n, 1)) client_gone = 1;
             }
         } else {
-            if (t == IM_END || t == eng.eos2 || t == eng.eos) {
+            if (t == IM_END || t == eng.eos2 || t == eng.eos || (eng.llama && t == L3_EOM)) {   // (L3_EOM: end of a tool call)
                 finish = "stop";
                 break;
             }
