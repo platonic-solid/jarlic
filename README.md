@@ -47,15 +47,20 @@ follow-up, and the console's own chat screen.
 | Llama tokenizer (`tokenizer.bin`, digit rule `\p{N}{1,3}` for `eng.llama`) | prompt token-identical to HF `apply_chat_template` |
 | Llama 3.x chat template (API + chat screen, `<|eot_id|>` / `<|eom_id|>` stops) | works |
 | Tool calls: `{"name":…, "parameters":…}` reply → OpenAI `tool_calls`; tools JSON in the first user message | works |
-| Prompt reading in batches (`engine.c prefill` with `prefill.h`: `mm_q4i_rows`/`mm_q3i_rows`, `rmsnorm_rows`, `silu_mul_rows`; attention per token over the cache) | compiles and builds for the three cloves; **not yet timed on console** (`/data/garlic_pf.txt` = `0` turns batches off, token by token as before) |
+| Prompt reading in batches (`engine.c prefill` with `prefill.h`: `mm_q4i_rows`/`mm_q3i_rows` (+`r8` …), `rmsnorm_rows`, `silu_mul_rows`; attention per token over the cache) | **works on console** (3B): 451-token prompt read in 3.30 s against 7.25 s token by token (2.2×), same replies; `mm tune` picked `r8` for its four shapes (`/data/garlic_pf.txt` = `0` turns batches off) |
 
-`perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`): #63.1 and
-#63.2 are in (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch) — on a base PS4 a
-442-token prompt reads in 4.73 s against 1.23's 5.38 s. #62.1 is in too (the API writes the question's copy to its
-file once a run and keeps the tips in the work memory). #62.2 (load the activations ahead with `s_load_dwordx16`)
-was built and measured on the console, then reverted: it made the 8-token `w8` kernels 30-50 % slower (e.g. q4s
-12416x4096 n=8: 0.843 ms against 0.579 ms; more registers, 4 -> 3 waves a SIMD, the volatile products) and the prompt
-read 4.82 s against 4.73 s.
+`perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`), measured on a
+base PS4 (fw 13.02, full voice stack loaded):
+- #63.1 + #63.2 (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch): prompt reading
+  444 tokens cold, temp 0: 4.91 s against 1.23's 4.99 s (a small ~2 % gain; the issue's larger figure was not
+  reached).
+- #62.1 (the API writes the question's copy to its file once a run, at the first tip, and keeps the tips at the start
+  of the work memory): a 5-step tool chain through the API takes 12.4 s against 1.23's 17.9 s (-31 %): 1.23 writes
+  and reads back a 50 MiB tip file at every step, ours writes the question's copy once (1.4 s) and the steps then go
+  on from the tip in memory (~1.05 s a step).
+- #62.2 (load the activations ahead with `s_load_dwordx16`) was built and measured on the console, then reverted: it
+  made the 8-token `w8` kernels 30-50 % slower (e.g. q4s 12416x4096 n=8: 0.843 ms against 0.579 ms; more registers,
+  4 -> 3 waves a SIMD, the volatile products) and the prompt read 4.82 s against 4.73 s.
 
 ## How the Llama path differs from Qwen3.5
 
