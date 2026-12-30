@@ -10,9 +10,16 @@
 // RoPE on all 128 dims, vocab 128256. MAX_SEQ must equal the PML1 index's max_seq (rope table and cache).
 // fp16 KV cache (k transposed [n_kv][head_dim][max_seq], v [max_seq][n_kv][head_dim]), no ATTN_SPLIT, no V_INT8.
 
+// The shape is compiled in (pc/export_kernels_llama.py sets it; HEAD_DIM 128 for 3B/8B, 64 for 1B).
+#ifndef HEAD_DIM
 #define HEAD_DIM 128
+#endif
+#ifndef ROPE_DIM
 #define ROPE_DIM 128
+#endif
+#ifndef MAX_SEQ
 #define MAX_SEQ 4096
+#endif
 
 #define ATTN_NO_QK_NORM
 #include "common.h"

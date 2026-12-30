@@ -536,7 +536,8 @@ layout:;   // (again from here with 16K when 32K leaves too little)
         fail(e, "no windowed attention kernels in kernels.bin (shaders/attn_long.h, ATQ_WINDOW_KERNELS)");
         return -1;
     }
-    if (e->head_dim != (e->qwen35 ? 256u : 128u) || e->n_heads / e->n_kv > gqa_max || e->max_seq % ATT_BLOCK) {
+    if ((e->llama ? (e->head_dim != 64u && e->head_dim != 128u) : e->head_dim != (e->qwen35 ? 256u : 128u)) ||
+        e->n_heads / e->n_kv > gqa_max || e->max_seq % ATT_BLOCK) {
         fail(e, "model shape not supported by the kernels (max_seq %u, head_dim %u, %u query heads per kv head)",
              e->max_seq, e->head_dim, e->n_heads / e->n_kv);
         return -1;

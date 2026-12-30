@@ -11,7 +11,7 @@ Format (Jarlic's own; differs from PMDL/PMQ5, see pc/export_chat.py):
       embed, final_norm, then per layer: attn_norm, mlp_norm, wqkv, wo, wgu, wdown; then lm_head if untied
   fmt: 0 f32 (norms: rows = cols = 0), 3 q4i (pc/q4.py: interleave_q4; scales = byte length of the nibble part)
 
-Run: python convert_llama.py [--model-dir DIR] [--out-dir DIR] [--max-seq N] [--check]
+Run: python convert_llama.py [--model-dir DIR] [--out-dir DIR] [--name FILE] [--max-seq N] [--check]
 """
 import json
 import struct
@@ -50,7 +50,7 @@ def deinterleave_q4(nib, sc, rows, cols):
     return np.ascontiguousarray(p), np.ascontiguousarray(s)
 
 
-def convert(model_dir, out_dir, max_seq):
+def convert(model_dir, out_dir, max_seq, name=NAME):
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((model_dir / "config.json").read_text())
     w = LazyWeights(model_dir)
@@ -65,7 +65,7 @@ def convert(model_dir, out_dir, max_seq):
     eos = int(cfg.get("eos_token_id", 2))
     eos2 = 128009 if rope_kind else eos          # <|eot_id|> for Llama 3.x
 
-    bin_path = out_dir / f"{NAME}.bin"
+    bin_path = out_dir / f"{name}.bin"
     tensors, offset = [], 0
 
     with open(bin_path, "wb") as f:
@@ -105,7 +105,7 @@ def convert(model_dir, out_dir, max_seq):
 
     head = struct.pack("<4s10I2f128sQI", b"PML1", n_layers, hidden, inter, n_heads, n_kv, hd, vocab, max_seq,
                        eos, eos2, float(cfg["rms_norm_eps"]), float(cfg["rope_theta"]),
-                       f"/data/{NAME}.bin".encode(), offset, len(tensors))
+                       f"/data/{name}.bin".encode(), offset, len(tensors))
     ext = struct.pack("<8I", hd, rope_kind, 0 if tied else 1, 0,
                       fbits(rs.get("factor", 1.0)), fbits(rs.get("low_freq_factor", 1.0)),
                       fbits(rs.get("high_freq_factor", 4.0)), int(rs.get("original_max_position_embeddings", 8192)))
@@ -117,11 +117,11 @@ def convert(model_dir, out_dir, max_seq):
     return tensors
 
 
-def check(model_dir, out_dir, tensors):
+def check(model_dir, out_dir, tensors, name=NAME):
     """Read the written weights back and confirm the index records match (deinterleave == quantize)."""
     cfg = json.loads((model_dir / "config.json").read_text())
     w = LazyWeights(model_dir)
-    bin_path = out_dir / f"{NAME}.bin"
+    bin_path = out_dir / f"{name}.bin"
     ok = True
     for key in ("embed", "3.wqkv", "3.wgu", "3.wdown", "final_norm"):
         t = next(x for x in tensors if x["key"] == key)
@@ -154,9 +154,10 @@ if __name__ == "__main__":
     md = Path(arg("model-dir", str(MODEL_DIR)))
     od = Path(arg("out-dir", str(OUT_DIR)))
     ms = int(arg("max-seq", "4096"))
+    nm = arg("name", NAME)
     if "--check" in sys.argv and (od / "model.json").exists():
         tensors = json.loads((od / "model.json").read_text())["tensors"]
     else:
-        tensors = convert(md, od, ms)
+        tensors = convert(md, od, ms, nm)
     if "--check" in sys.argv:
-        sys.exit(0 if check(md, od, tensors) else 1)
+        sys.exit(0 if check(md, od, tensors, nm) else 1)
