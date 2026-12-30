@@ -210,5 +210,8 @@ int api_assistant_tool_calls(const JNode* pool, int msg, Sb* out);
 // booleans, objects) are given as JSON values.
 int api_parse_tool_calls(const JNode* pool, const ChatRequest* req, const char* text, size_t len, Sb* content_out,
                          ApiToolCall* calls, int max_calls);
+// Jarlic: a Llama 3.2 reply's tool call: a JSON object {"name": ..., "parameters": {...}} (its chat template's form).
+// The text before the object goes to content_out. Returns how many were read (0 or 1).
+int api_parse_tool_calls_llama(const char* text, size_t len, Sb* content_out, ApiToolCall* calls, int max_calls);
 
 #endif

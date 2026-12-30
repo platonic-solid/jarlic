@@ -1264,3 +1264,43 @@ int api_parse_tool_calls(const JNode* pool, const ChatRequest* req, const char* 
     }
     return count;
 }
+
+// ---- Jarlic: Llama 3.2 tool calls --------------------------------------------------------------------------------
+// The reply itself is the call: {"name": "get_weather", "parameters": {"city": "Lima"}} (its chat template's format).
+int api_parse_tool_calls_llama(const char* text, size_t len, Sb* content_out, ApiToolCall* calls, int max_calls) {
+    if (!text || !len || max_calls < 1) return 0;
+    const char* end = text + len;
+    const char* b = memchr(text, '{', len);
+    if (!b) return 0;
+    const char* e = end;
+    while (e > b && (e[-1] == ' ' || e[-1] == '\n' || e[-1] == '\r' || e[-1] == '\t')) e--;
+    int root;
+    JNode* jpool = json_parse_grow(b, (size_t)(e - b), 256, &root);
+    int nm = jpool && jpool[root].type == J_OBJ ? json_get(jpool, root, "name") : -1;
+    if (nm < 0 || jpool[nm].type != J_STR) {
+        free(jpool);
+        return 0;
+    }
+    if (content_out) {
+        const char* ce = b;
+        while (ce > text && (ce[-1] == ' ' || ce[-1] == '\t' || ce[-1] == '\n' || ce[-1] == '\r')) ce--;
+        if (ce > text) sb_add(content_out, text, (size_t)(ce - text));
+    }
+    ApiToolCall* tc = &calls[0];
+    memset(tc, 0, sizeof(*tc));
+    snprintf(tc->id, sizeof(tc->id), "call_1");
+    Sb ns;
+    sb_init(&ns);
+    json_str_sb(jpool, nm, &ns);
+    size_t nk = ns.n < sizeof(tc->name) - 1 ? ns.n : sizeof(tc->name) - 1;
+    if (ns.p) memcpy(tc->name, ns.p, nk);
+    tc->name[nk] = 0;
+    sb_free(&ns);
+    sb_init(&tc->arguments);
+    int args = json_get(jpool, root, "parameters");
+    if (args >= 0 && jpool[args].type == J_OBJ) json_write(jpool, args, &tc->arguments);
+    else if (args >= 0 && jpool[args].type == J_STR) json_str_sb(jpool, args, &tc->arguments);
+    else sb_str(&tc->arguments, "{}");
+    free(jpool);
+    return 1;
+}

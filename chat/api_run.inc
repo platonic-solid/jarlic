@@ -445,34 +445,122 @@ static int api_l3_header(uint32_t* ids, int n, int cap, const char* role) {
     return encode_into(ids, n, cap, "\n\n");
 }
 
+// Jarlic: an assistant message's tool_calls in Llama 3.2's form: {"name": "f", "parameters": {...}} per call
+static int api_l3_calls_text(const JNode* pool, int msg, Sb* out) {
+    int tcs = json_get(pool, msg, "tool_calls");
+    if (tcs < 0 || pool[tcs].type == J_NULL) return 0;
+    if (pool[tcs].type != J_ARR) return -1;
+    int count = 0;
+    for (int c = pool[tcs].first; c >= 0; c = pool[c].next) {
+        int fn = json_get(pool, c, "function");
+        if (fn < 0 || pool[fn].type != J_OBJ) fn = c;
+        int nm = json_get(pool, fn, "name");
+        if (nm < 0 || pool[nm].type != J_STR) return -1;
+        if (count > 0) sb_add(out, "\n", 1);
+        sb_str(out, "{\"name\": ");
+        json_str_sb(pool, nm, out);
+        sb_str(out, ", \"parameters\": ");
+        int args = json_get(pool, fn, "arguments");
+        if (args >= 0 && pool[args].type == J_STR) sb_add(out, pool[args].s, pool[args].slen);
+        else if (args >= 0 && pool[args].type != J_NULL) json_write(pool, args, out);
+        else sb_str(out, "{}");
+        sb_str(out, "}");
+        count++;
+    }
+    return count;
+}
+
 static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think_switch, int* tool_turn) {
     const int cap = API_IDS - API_TAIL;
+    int has_tools = cr->n_tools > 0 && cr->tool_choice != TOOL_NONE;
     int n = 0;
     *think_switch = -1;
     *tool_turn = 0;
     api_sys_end = 0;
     api_ids[n++] = L3_BOS;
-    for (int m = pool[cr->messages].first; m >= 0; m = pool[m].next) {
-        Sb content;
+    // The system block the template writes: "Cutting Knowledge Date ... Today Date ..." and the request's own system
+    // text (its first message, if a system one). With tools: "Environment: ipython" first.
+    Sb sys;
+    sb_init(&sys);
+    if (has_tools) sb_str(&sys, "Environment: ipython\n");
+    sb_str(&sys, "Cutting Knowledge Date: December 2023\nToday Date: 30 Dec 2026\n\n");
+    int m = pool[cr->messages].first;
+    if (m >= 0) {
+        Sb own;
+        sb_init(&own);
+        char role[16] = "user";
+        int ok = api_message(pool, m, role, sizeof(role), &own) == 0;
+        api_role(role);
+        if (ok && api_role_is(role, "system")) {
+            api_trim(&own);
+            if (own.p) sb_add(&sys, own.p, own.n);
+            m = pool[m].next;
+        }
+        sb_free(&own);
+    }
+    if (sys.oom) {
+        sb_free(&sys);
+        return -4;
+    }
+    n = api_l3_header(api_ids, n, cap, "system");
+    n = encode_into(api_ids, n, cap, sys.p);
+    if (n < cap) api_ids[n++] = L3_EOT;
+    api_sys_end = n;
+    sb_free(&sys);
+    // The tools' preamble, before the first user message (Llama 3.2's template: tools in the first user message)
+    Sb tb;
+    sb_init(&tb);
+    if (has_tools) {
+        sb_str(&tb, "Given the following functions, please respond with a JSON for a function call with its proper "
+                    "arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, "
+                    "\"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n");
+        for (int c = pool[cr->tools].first; c >= 0; c = pool[c].next) {
+            json_write_spaced(pool, c, &tb);
+            sb_str(&tb, "\n\n");
+        }
+        if (tb.oom) {
+            sb_free(&tb);
+            return -4;
+        }
+    }
+    int tools_pending = has_tools;
+    for (; m >= 0; m = pool[m].next) {
+        Sb content, calls;
         sb_init(&content);
+        sb_init(&calls);
         char role[16] = "user";
         int ok = api_message(pool, m, role, sizeof(role), &content) == 0;
         api_role(role);
-        if (!ok || content.oom) {
-            int r = content.oom ? -4 : -1;
+        int assistant = api_role_is(role, "assistant");
+        int n_calls = ok && assistant ? api_l3_calls_text(pool, m, &calls) : 0;
+        if (!ok || n_calls < 0 || content.oom || calls.oom) {
+            int r = content.oom || calls.oom ? -4 : ok && n_calls < 0 ? -3 : -1;
             sb_free(&content);
+            sb_free(&calls);
+            sb_free(&tb);
             return r;
         }
         api_trim(&content);
-        const char* r = api_role_is(role, "assistant") ? "assistant"
-                        : api_role_is(role, "system") ? "system" : "user";
-        n = api_l3_header(api_ids, n, cap, r);
-        if (content.p) n = encode_into(api_ids, n, cap, content.p);
+        if (api_role_is(role, "tool")) {   // a tool's result: an ipython turn, as the template writes it
+            n = api_l3_header(api_ids, n, cap, "ipython");
+            if (content.p) n = encode_into(api_ids, n, cap, content.p);
+        } else {
+            n = api_l3_header(api_ids, n, cap, assistant ? "assistant" : "user");
+            if (!assistant && tools_pending && tb.p) n = encode_into(api_ids, n, cap, tb.p);
+            if (!assistant) tools_pending = 0;
+            if (n_calls) n = encode_into(api_ids, n, cap, calls.p);
+            else if (content.p) n = encode_into(api_ids, n, cap, content.p);
+        }
         if (n < cap) api_ids[n++] = L3_EOT;
-        if (!api_sys_end && api_role_is(role, "system")) api_sys_end = n;
+        *tool_turn = api_role_is(role, "tool") ? 1 : 0;
         sb_free(&content);
-        if (n + 2 > cap) return -2;
+        sb_free(&calls);
+        if (n + 2 > cap) {
+            sb_free(&tb);
+            return -2;
+        }
     }
+    sb_free(&tb);
     return n;
 }
 
@@ -1320,7 +1408,7 @@ static void api_job(ApiJob* job) {
                     in_call = 1;
                 }
             }
-            if (streamed && !in_call && pend.n) {
+            if (streamed && !in_call && pend.n && !(has_tools && eng.llama)) {
                 // with tools, spaces and line breaks at the end wait for what comes next: before a call they are left
                 // out, as from the content of a whole reply
                 size_t safe = has_tools ? api_trim_end(pend.p, api_tool_prefix(pend.p, pend.n)) : pend.n;
@@ -1374,7 +1462,11 @@ static void api_job(ApiJob* job) {
     Sb before;
     sb_init(&before);
     int n_calls = 0;
-    if (has_tools && !strcmp(finish, "stop") && text.p && strstr(text.p, "<tool_call>")) {
+    if (has_tools && !strcmp(finish, "stop") && text.p && eng.llama) {   // Jarlic: Llama 3.2's JSON call
+        n_calls = api_parse_tool_calls_llama(text.p, text.n, &before, calls,
+                                             cr.parallel_tool_calls ? API_MAX_TOOL_CALLS : 1);
+        for (int i = 0; i < n_calls; i++) snprintf(calls[i].id, sizeof(calls[i].id), "call_%s_%d", id + 9, i + 1);
+    } else if (has_tools && !strcmp(finish, "stop") && text.p && strstr(text.p, "<tool_call>")) {
         // the tools' schemas say which arguments are not strings (without them, out of memory: all are text)
         ChatRequest again;
         pool = api_chat_parse_pool(job->body, job->body_len, &again, &err);
