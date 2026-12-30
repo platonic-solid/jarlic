@@ -32,15 +32,22 @@ architecture can be converted, loaded and run on the console.
 
 ## Status (2026-12-30)
 
+**Works on the console** (base PS4, fw 13.02, GoldHEN): Llama 3.2 3B Instruct (q4i, 1724 MiB) → loads in
+18 s, 2183 of 4654 MiB GPU, 4096 context, ~53–57 tokens/s decode. Verified through the OpenAI-compatible API:
+chat, system messages, multi-turn, **tool calls** (Llama 3.2 JSON form, non-stream and stream), tool-result
+follow-up, and the console's own chat screen.
+
 | Piece | State |
 |---|---|
 | Unmodified garlic-llm build on Linux (Dell build host) | works — recipe in [`llama_port/README.md`](../../llama_port/README.md) |
-| `pc/llama_ref.py` — NumPy yardstick (llama3 RoPE scaling, GQA, tied head, q4) | works: greedy *"The capital of Peru is"* → `' Lima. Lima is the largest city in Peru and the third'` |
-| `pc/convert_llama.py` — HF safetensors → q4i + **PML1** index | works: Llama 3.2 3B → `1724 MiB`, 170 tensors; `--check` bit-compares every record with `quantize_q4` |
-| `shaders/llama.cl` + `pc/export_kernels_llama.py` | compiles: 18 kernels (`head_dim 128`, `rope 128`, `MAX_SEQ 4096`, `ATTN_NO_QK_NORM`) |
-| Engine: `PML1` index, llama3 RoPE table, 6-tensor layers in `step()` | in the tree, builds clean; **console run pending** |
-| `build_chat.py --llama` → "Jarlic Llama test" (`PSAI00010`) | builds; staged on the console (`/data/pkg/Jarlic-Llama-test.pkg`, weights `/data/llama-3.2-3b-q4i.bin`) |
-| Llama tokenizer pre-tokenizer / chat template / tool calls | **not yet** (the API template is Qwen3.5's, baked in C) |
+| `pc/llama_ref.py` — NumPy yardstick (llama3 RoPE scaling, GQA, tied head, q4) | matches the PS4 token-for-token on the chat-template prompt |
+| `pc/convert_llama.py` — HF safetensors → q4i + **PML1** index | works (`--check` bit-compares every record with `quantize_q4`) |
+| `shaders/llama.cl` + `pc/export_kernels_llama.py` | 18 kernels (`head_dim 128`, `rope 128`, `MAX_SEQ 4096`, `ATTN_NO_QK_NORM`) |
+| Engine: `PML1` index, llama3 RoPE table, 6-tensor layers in `step()` | works on console |
+| `build_chat.py --llama` → "Jarlic Llama test" (`PSAI00010`) | works; `/data/llama-3.2-3b-q4i.bin` |
+| Llama tokenizer (`tokenizer.bin`, digit rule `\p{N}{1,3}` for `eng.llama`) | prompt token-identical to HF `apply_chat_template` |
+| Llama 3.x chat template (API + chat screen, `<|eot_id|>` / `<|eom_id|>` stops) | works |
+| Tool calls: `{"name":…, "parameters":…}` reply → OpenAI `tool_calls`; tools JSON in the first user message | works |
 
 `perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`).
 
