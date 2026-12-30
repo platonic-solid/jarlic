@@ -47,7 +47,7 @@ follow-up, and the console's own chat screen.
 | Llama tokenizer (`tokenizer.bin`, digit rule `\p{N}{1,3}` for `eng.llama`) | prompt token-identical to HF `apply_chat_template` |
 | Llama 3.x chat template (API + chat screen, `<|eot_id|>` / `<|eom_id|>` stops) | works |
 | Tool calls: `{"name":…, "parameters":…}` reply → OpenAI `tool_calls`; tools JSON in the first user message | works |
-| Prompt reading in batches (`engine.c prefill` with `prefill.h`: `mm_q4i_rows`/`mm_q3i_rows` (+`r8` …), `rmsnorm_rows`, `silu_mul_rows`; attention per token over the cache) | **works on console** (3B): 451-token prompt read in 3.30 s against 7.25 s token by token (2.2×), same replies; `mm tune` picked `r8` for its four shapes (`/data/garlic_pf.txt` = `0` turns batches off) |
+| Prompt reading in batches (`engine.c prefill` with `prefill.h`: `mm_q4i_rows`/`mm_q3i_rows` (+`r8` …), `rmsnorm_rows`, `silu_mul_rows`; attention per token over the cache) | **works on console**: 3B 451-token prompt 3.30 s against 7.25 s token by token (2.2×), same replies; 8B 7.12 s (its q3i gate/up `28672x4096` tuned to `mm_q3i_r8`, answers right); `mm tune` picked `r8` for every shape (`/data/garlic_pf.txt` = `0` turns batches off) |
 
 `perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`), measured on a
 base PS4 (fw 13.02, full voice stack loaded):
