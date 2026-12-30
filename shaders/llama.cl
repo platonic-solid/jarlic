@@ -24,3 +24,4 @@
 #define ATTN_NO_QK_NORM
 #include "common.h"
 #include "attn.h"
+#include "prefill.h"   // Jarlic: the prompt in batches (mm_q4i_rows, rmsnorm_rows, silu_mul_rows: engine.c prefill)

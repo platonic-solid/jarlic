@@ -1,5 +1,6 @@
 // ---- Reading the prompt in batches (chat/engine.c prefill) -----------------------------------------------------
-// Include in qwen35.cl after common.h (DK, DV defined). Up to 32 prompt tokens go through each layer together:
+// Include in qwen35.cl after common.h (DK, DV defined; Jarlic's llama.cl includes it too, without delta_rows). Up to 32
+// prompt tokens go through each layer together:
 // the matrices are read and unpacked once for all of them (matrix x matrix instead of 32 matrix x vector), the
 // Gated DeltaNet state stays in registers across the tokens (one load and one store per batch instead of per
 // token), and the attention runs token by token over the cache (attn.h / attn_tq.h, one dispatch each).
@@ -347,6 +348,7 @@ void conv_silu_rows(global float* x, global const float* w, global float* state,
     s[2] = s2;
 }
 
+#if defined(DK) && defined(DV)   // (no Gated DeltaNet in Jarlic's llama.cl: no DK / DV there)
 // delta_step (qwen35.cl) for `rows` consecutive tokens: the state of value head GID is read once, updated token by
 // token in registers (the same operations in the same order as delta_step) and written once. x rows of ldx floats,
 // out rows of n_vh * DV.
@@ -422,3 +424,4 @@ void delta_rows(global const float* x, global const float* A, global const float
     for (uint i = 0; i < 64; i++) S[(ulong)i * DV] = st[i];
 }
 
+#endif

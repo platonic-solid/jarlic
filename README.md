@@ -41,12 +41,13 @@ follow-up, and the console's own chat screen.
 | Unmodified garlic-llm build on Linux (the build host) | works — recipe in [`llama_port/README.md`](llama_port/README.md) |
 | `pc/llama_ref.py` — NumPy yardstick (llama3 RoPE scaling, GQA, tied head, q4) | matches the PS4 token-for-token on the chat-template prompt |
 | `pc/convert_llama.py` — HF safetensors → q4i + **PML1** index | works (`--check` samples a few tensors (embed, layer 3's wqkv/wgu/wdown, final norm) against `quantize_q4`; for q3i gate/up it only checks the size) |
-| `shaders/llama.cl` + `pc/export_kernels_llama.py` | 18 kernels (`head_dim 128`, `rope 128`, `MAX_SEQ 4096`, `ATTN_NO_QK_NORM`) |
+| `shaders/llama.cl` + `pc/export_kernels_llama.py` | 32 kernels (decode + `attn.h` + `prefill.h`: the prompt in batches; `head_dim` 64/128, `rope` 64/128, `MAX_SEQ 4096`, `ATTN_NO_QK_NORM`) |
 | Engine: `PML1` index, llama3 RoPE table, 6-tensor layers in `step()` | works on console |
 | `build_chat.py --llama` → "Jarlic Llama test" (`PSAI00010`) | works; `/data/llama-3.2-3b-q4i.bin` |
 | Llama tokenizer (`tokenizer.bin`, digit rule `\p{N}{1,3}` for `eng.llama`) | prompt token-identical to HF `apply_chat_template` |
 | Llama 3.x chat template (API + chat screen, `<|eot_id|>` / `<|eom_id|>` stops) | works |
 | Tool calls: `{"name":…, "parameters":…}` reply → OpenAI `tool_calls`; tools JSON in the first user message | works |
+| Prompt reading in batches (`engine.c prefill` with `prefill.h`: `mm_q4i_rows`/`mm_q3i_rows`, `rmsnorm_rows`, `silu_mul_rows`; attention per token over the cache) | compiles and builds for the three cloves; **not yet timed on console** (`/data/garlic_pf.txt` = `0` turns batches off, token by token as before) |
 
 `perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`): #63.1 and
 #63.2 are in (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch), #62.2 (the SWAR

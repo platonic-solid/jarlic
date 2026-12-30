@@ -371,12 +371,14 @@ static int load_kernels(Engine* e, const char* dir) {
     static const char* pf_names[7] = {"mm_q4i_rows", "mm_q3i_rows", "rmsnorm_rows", "silu_mul_rows",
                                       "mul_sigmoid_rows", "conv_silu_rows", "delta_rows"};
     const GpuKernel** pf_k[7] = {&e->k_mm4r, &e->k_mm3r, &e->k_rmsr, &e->k_silur, &e->k_sigr, &e->k_convr, &e->k_deltar};
-    e->pf = e->qwen35 && (e->cpu_embed || e->k_embed);
+    // (Jarlic: the llama path too: its layers have the q4i/q3i matrices and use the full-attention kernels; no gate,
+    // conv or delta rows)
+    e->pf = (e->qwen35 || e->llama) && (e->cpu_embed || e->k_embed);
     for (int j = 0; j < 7; j++) {
         *pf_k[j] = NULL;
         for (int i = 0; i < e->nk; i++)
             if (!strcmp(e->k[i].name, pf_names[j])) *pf_k[j] = &e->k[i];
-        if (!*pf_k[j]) e->pf = 0;
+        if (!*pf_k[j] && (!e->llama || j < 4)) e->pf = 0;
     }
     {   // /data/garlic_pf.txt = 0: the prompt token by token again, without rebuilding (the 16K context stays)
         size_t fs;
@@ -436,6 +438,16 @@ static double rope_inv_freq(const Engine* e, uint32_t i) {
         }
     }
     return inv;
+}
+
+// The four matrices of a layer the prompt's batches multiply (shaders/prefill.h): the qwen35 layer's (w_in | wqkv,
+// wo | wout, wgu, wdown) or Jarlic's llama layer's (wqkv, wo, wgu, wdown at b + 2 .. b + 5).
+static void pf_mats(const Engine* e, uint32_t b, int full, uint32_t m[4]) {
+    if (e->llama) {
+        m[0] = b + 2, m[1] = b + 3, m[2] = b + 4, m[3] = b + 5;
+        return;
+    }
+    m[0] = b + (full ? 4 : 2), m[1] = b + (full ? 5 : 7), m[2] = b + (full ? 6 : 8), m[3] = b + (full ? 7 : 9);
 }
 
 int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
@@ -689,8 +701,8 @@ layout:;   // (again from here with 16K when 32K leaves too little)
     // the batched prompt: q4i / q3i matrices (rows in tiles of 64), and e->pf_rows rows of each buffer
     uint64_t pf_wa = 0, pf_wh = 0;
     for (uint32_t i = 0; e->pf && i < e->n_layers; i++) {
-        uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1;
-        uint32_t m[4] = {b + (full ? 4 : 2), b + (full ? 5 : 7), b + (full ? 6 : 8), b + (full ? 7 : 9)};
+        uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1, m[4];
+        pf_mats(e, b, (int)full, m);
         for (int j = 0; j < 4; j++) {
             const Tensor* t = &e->t[m[j]];
             int sw = t->fmt == 6 || t->fmt == 8;
@@ -1235,7 +1247,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
     for (uint32_t i = l0; i < l1; i++) {
         uint32_t b = e->layer_base[i];
         int full = e->full_mask >> i & 1;
-        uint32_t mlp = b + (full ? 6 : 8);
+        uint32_t mlp = e->llama ? b + 4 : b + (full ? 6 : 8);
         uint64_t kc = e->kc[i], vc = e->vc[i];
         dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, (double)e->eps), n, 256);
         if (!full) {   // Gated DeltaNet: input projection, conv + delta rule over the tokens in order, out projection
@@ -1254,6 +1266,23 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
                           e->n_vh, (double)e->eps, ld, n),
                      e->n_vh, 256);
             mmr(e, b + 7, e->pf_h, e->pf_x, n, 1);
+        } else if (e->llama) {   // Jarlic: a Llama layer (full attention, no q/k norm, no gate): wqkv, attention, wo
+            uint32_t ld = e->t[b + 2].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv;
+            double sc = 1.0 / sqrt((double)e->head_dim);
+            mmr(e, b + 2, e->pf_xn, e->pf_a, n, 0);
+            for (uint32_t r = 0; r < n; r++)   // RoPE and the cache, a row at a time (step()'s llama qk: no norms)
+                dispatch(e, e->k_qk, args(e, "ppppppuuuf", e->pf_a + (uint64_t)r * ld * 4, 0, 0, e->rope, kc, vc,
+                                          pos0 + r, e->n_heads, e->n_kv, (double)e->eps), G, 64);
+            for (uint32_t r = 0; r < n; r++) {   // row r sees positions up to its own (all written above)
+                uint64_t q = e->pf_a + (uint64_t)r * ld * 4, out = e->pf_h + (uint64_t)r * nq * 4;
+                uint32_t pos = pos0 + r, blocks = pos / ATT_BLOCK + 1;
+                dispatch(e, e->k_attn, args(e, "pppppuuuf", q, kc, vc, e->attn_part, out, pos, e->n_heads, e->n_kv,
+                                            sc), blocks * e->n_kv, 256);
+                if (blocks > 1)
+                    dispatch(e, e->k_attn_comb, args(e, "ppuu", e->attn_part, out, e->n_heads, blocks), e->n_heads,
+                             e->head_dim);
+            }
+            mmr(e, b + 3, e->pf_h, e->pf_x, n, 1);
         } else {       // full attention: q | k | v | gate for all, then norms + RoPE + cache and attention per token
             uint32_t ld = e->t[b + 4].rows, nq = e->n_heads * e->head_dim, G = e->n_heads + 2 * e->n_kv, n_att = n;
             double sc = 1.0 / sqrt((double)e->head_dim);
@@ -1969,8 +1998,8 @@ static void mm_tune(Engine* e) {
     e->pf_nmm = 0;
     if (!e->pf) return;
     for (uint32_t i = 0; i < e->n_layers && e->pf_nmm < 8; i++) {
-        uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1;
-        uint32_t m[4] = {b + (full ? 4 : 2), b + (full ? 5 : 7), b + (full ? 6 : 8), b + (full ? 7 : 9)};
+        uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1, m[4];
+        pf_mats(e, b, (int)full, m);
         for (int j = 0; j < 4 && e->pf_nmm < 8; j++) {
             const Tensor* t = &e->t[m[j]];
             if (t->fmt == 6 || t->fmt == 8 || t->fmt == 9 || (t->fmt >= 16 && t->fmt <= 20)) continue;   // (none)
