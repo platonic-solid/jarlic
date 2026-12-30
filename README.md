@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-0C4ED6?style=flat-square&labelColor=101726" alt="License: GPLv3" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-0C4ED6?style=flat-square&labelColor=101726" alt="License: GPLv3" /></a>
   <img src="https://img.shields.io/badge/Platform-PS4%20%2F%20PS4%20Pro-0C4ED6?style=flat-square&labelColor=101726" alt="Platform: PS4 / PS4 Pro" />
   <img src="https://img.shields.io/badge/API-OpenAI--Compatible%20%3A8080-0C4ED6?style=flat-square&labelColor=101726" alt="OpenAI-Compatible API on port 8080" />
   <img src="https://img.shields.io/badge/Upstream-Garlic%20LLM-DFD4BA?style=flat-square&labelColor=101726" alt="Upstream: Garlic LLM" />
