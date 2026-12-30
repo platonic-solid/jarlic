@@ -217,6 +217,10 @@ int api_parse_tool_calls(const JNode* pool, const ChatRequest* req, const char* 
 // (pool, req: the request again, for the tools offered: a call must name one of them)
 int api_parse_tool_calls_llama(const JNode* pool, const ChatRequest* req, const char* text, size_t len,
                                ApiToolCall* calls, int max_calls);
+// Gemma 4 (docs/gemma4/NOTES.md): <|tool_call>call:NAME{key:value,...}<tool_call|> ...; strings <|"|>..<|"|>. Calls
+// name only tools the request offered; *before (if not NULL) gets the bytes of text before the first call.
+int api_parse_tool_calls_gemma(const JNode* pool, const ChatRequest* req, const char* text, size_t len,
+                               ApiToolCall* calls, int max_calls, size_t* before);
 // Jarlic: today's date as the Llama 3.x template writes it ("30 Dec 2026"), from the console's clock.
 void api_today_date(char* out, size_t size);
 

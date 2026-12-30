@@ -41,6 +41,7 @@ typedef struct {
     int qwen35, ctx_limit;
     uint32_t eos, eos2;
     int llama;                    // (Jarlic: the Llama 3.x prompt and stops; 0: Qwen3.5)
+    int gemma4;                   // (Jarlic: the Gemma 4 prompt, tools and stops)
     char error[160];
     struct {
         uint64_t ws_begin, ws_end;   // the dictation's work memory (0, 0: none, so the API keeps no state)
@@ -3365,6 +3366,209 @@ static void test_llama_calls(void) {
     free(pool);
 }
 
+
+// ---- Jarlic: Gemma 4 (api_prompt_gemma4, api_turn_gemma4, api_parse_tool_calls_gemma) ----------------------------
+// The mock tokenizer maps each UTF-8 byte to byte + 1, so the text of a prompt is read back as bytes - 1 and the
+// special tokens (>= 256, here 2, 46..52, 105, 106) are told apart from it.
+static int g4_lit(uint32_t* a, int n, const char* s) {   // text -> ids (the mock tokenizer)
+    for (; *s; s++) a[n++] = (uint8_t)*s + 1;
+    return n;
+}
+static const char* G4_TOOLS = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],"
+                              "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+                              "\"description\":\"Weather\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+                              "\"city\":{\"type\":\"string\",\"description\":\"City\"}},"
+                              "\"required\":[\"city\"]}}}]}";
+static const char* G4_CALL_MSGS =
+    "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":null,"
+    "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+    "\"arguments\":\"{\\\"city\\\":\\\"Lima\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\","
+    "\"content\":\"{\\\"temp\\\": 20}\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\","
+    "\"description\":\"Weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\","
+    "\"description\":\"City\"}},\"required\":[\"city\"]}}}]}";
+static const char* G4_SYSTEM = "{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\" Be brief. \"},"
+                               "{\"role\":\"user\",\"content\":\"Hi\"}]}";
+
+static int g4_sys_exp(uint32_t* w) {   // <bos><|turn>system\nBe brief.<turn|>\n<|turn>user\nHi<turn|>\n
+    int n = 0;
+    w[n++] = 2, w[n++] = 105, n = g4_lit(w, n, "system\nBe brief.");
+    w[n++] = 106, n = g4_lit(w, n, "\n"), w[n++] = 105, n = g4_lit(w, n, "user\nHi");
+    w[n++] = 106, n = g4_lit(w, n, "\n");
+    return n;
+}
+
+static void test_gemma4_prompt(void) {
+    const char* err = NULL;
+    ChatRequest cr;
+    static uint32_t want[512];
+    eng.gemma4 = 1, eng.llama = 0, eng.qwen35 = 0, eng.ctx_limit = 4096;
+    const char* b1 = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}";
+    JNode* pool = api_chat_parse_pool(b1, strlen(b1), &cr, &err);
+    CHECK(pool != NULL);
+    if (!pool) return;
+    int ts, tt;
+    int n = api_prompt(pool, &cr, &ts, &tt);
+    int w = 0;
+    want[w++] = 2, want[w++] = 105, w = g4_lit(want, w, "user\nHi");
+    want[w++] = 106, w = g4_lit(want, w, "\n");
+    CHECK(n == w && !memcmp(api_ids, want, (size_t)w * 4) && ts == -1 && tt == 0 && api_g4_open == 0);
+    Sb text;
+    sb_init(&text);
+    int head = 0;
+    n = api_turn(n, 0, &cr, &text, &head);
+    want[w++] = 105, w = g4_lit(want, w, "model\n");
+    CHECK(n == w && !memcmp(api_ids, want, (size_t)w * 4) && head == n && text.n == 0);
+    free(pool);
+    // system message (trimmed), no tools
+    pool = api_chat_parse_pool(G4_SYSTEM, strlen(G4_SYSTEM), &cr, &err);
+    CHECK(pool != NULL);
+    if (pool) {
+        w = g4_sys_exp(want);
+        n = api_prompt(pool, &cr, &ts, &tt);
+        CHECK(n == w && !memcmp(api_ids, want, (size_t)w * 4));
+        CHECK(api_sys_end == 2 + 7 + 9 + 2);   // <bos><|turn>system\n Be brief.<turn|>\n
+        free(pool);
+    }
+    // tools: declarations in the system turn
+    pool = api_chat_parse_pool(G4_TOOLS, strlen(G4_TOOLS), &cr, &err);
+    CHECK(pool != NULL && cr.n_tools == 1);
+    if (pool) {
+        w = 0;
+        want[w++] = 2, want[w++] = 105, w = g4_lit(want, w, "system\n");
+        want[w++] = 46, w = g4_lit(want, w, "declaration:get_weather{description:");
+        want[w++] = 52, w = g4_lit(want, w, "Weather"), want[w++] = 52;
+        w = g4_lit(want, w, ",parameters:{properties:{city:{description:");
+        want[w++] = 52, w = g4_lit(want, w, "City"), want[w++] = 52;
+        w = g4_lit(want, w, ",type:");
+        want[w++] = 52, w = g4_lit(want, w, "STRING"), want[w++] = 52;
+        w = g4_lit(want, w, "}},required:[");
+        want[w++] = 52, w = g4_lit(want, w, "city"), want[w++] = 52;
+        w = g4_lit(want, w, "],type:");
+        want[w++] = 52, w = g4_lit(want, w, "OBJECT"), want[w++] = 52;
+        w = g4_lit(want, w, "}}");
+        want[w++] = 47, want[w++] = 106, w = g4_lit(want, w, "\n");
+        want[w++] = 105, w = g4_lit(want, w, "user\nHi"), want[w++] = 106, w = g4_lit(want, w, "\n");
+        n = api_prompt(pool, &cr, &ts, &tt);
+        int same = n == w && !memcmp(api_ids, want, (size_t)w * 4);
+        if (!same) {
+            printf("DBG tools n=%d w=%d\n", n, w);
+            for (int q = 0; q < n && q < w; q++)
+                if (api_ids[q] != want[q]) {
+                    printf("  first diff at %d: got %u want %u\n", q, api_ids[q], want[q]);
+                    break;
+                }
+        }
+        CHECK(same);
+        free(pool);
+    }
+    // an assistant call and a tool response: the response stays inside the model turn, and api_turn adds no header
+    pool = api_chat_parse_pool(G4_CALL_MSGS, strlen(G4_CALL_MSGS), &cr, &err);
+    CHECK(pool != NULL);
+    if (pool) {
+        w = 0;
+        want[w++] = 2, want[w++] = 105, w = g4_lit(want, w, "system\n");   // (tools are offered in G4_CALL_MSGS)
+        want[w++] = 46, w = g4_lit(want, w, "declaration:get_weather{description:");
+        want[w++] = 52, w = g4_lit(want, w, "Weather"), want[w++] = 52;
+        w = g4_lit(want, w, ",parameters:{properties:{city:{description:");
+        want[w++] = 52, w = g4_lit(want, w, "City"), want[w++] = 52;
+        w = g4_lit(want, w, ",type:");
+        want[w++] = 52, w = g4_lit(want, w, "STRING"), want[w++] = 52;
+        w = g4_lit(want, w, "}},required:[");
+        want[w++] = 52, w = g4_lit(want, w, "city"), want[w++] = 52;
+        w = g4_lit(want, w, "],type:");
+        want[w++] = 52, w = g4_lit(want, w, "OBJECT"), want[w++] = 52;
+        w = g4_lit(want, w, "}}");
+        want[w++] = 47, want[w++] = 106, w = g4_lit(want, w, "\n");
+        want[w++] = 105, w = g4_lit(want, w, "user\nHi"), want[w++] = 106, w = g4_lit(want, w, "\n");
+        want[w++] = 105, w = g4_lit(want, w, "model\n");
+        want[w++] = 48, w = g4_lit(want, w, "call:get_weather{city:");
+        want[w++] = 52, w = g4_lit(want, w, "Lima"), want[w++] = 52;
+        w = g4_lit(want, w, "}");
+        want[w++] = 49;
+        want[w++] = 50, w = g4_lit(want, w, "response:get_weather{value:");
+        want[w++] = 52, w = g4_lit(want, w, "{\"temp\": 20}"), want[w++] = 52;
+        w = g4_lit(want, w, "}");
+        want[w++] = 51;
+        n = api_prompt(pool, &cr, &ts, &tt);
+        int same = n == w && !memcmp(api_ids, want, (size_t)w * 4);
+        if (!same) {
+            printf("DBG callmsgs n=%d w=%d open=%d tt=%d\n", n, w, api_g4_open, tt);
+            for (int q = 0; q < n && q < w; q++)
+                if (api_ids[q] != want[q]) {
+                    printf("  first diff at %d: got %u want %u\n", q, api_ids[q], want[q]);
+                    break;
+                }
+        }
+        CHECK(same);
+        CHECK(api_g4_open == 1 && tt == 1);
+        int m = api_turn(n, 0, &cr, &text, &head);
+        CHECK(m == n && head == n);   // (no <|turn>model: the model continues the turn)
+        free(pool);
+    }
+    // tool_choice required / named: the reply begins with the call
+    pool = api_chat_parse_pool(G4_TOOLS, strlen(G4_TOOLS), &cr, &err);
+    if (pool) {
+        cr.tool_choice = TOOL_NAMED;
+        snprintf(cr.tool_name, sizeof(cr.tool_name), "get_weather");
+        n = api_prompt(pool, &cr, &ts, &tt);
+        sb_init(&text);
+        int m = api_turn(n, 0, &cr, &text, &head);
+        CHECK(text.p && !strcmp(text.p, "<|tool_call>call:get_weather{"));
+        CHECK(m == n + 7 + 1 + 5 + 12 && head == n + 7 && api_ids[n + 7] == 48);
+        int k = n + 7 + 1;
+        k = g4_lit(want, 0, "call:get_weather{");   // (length only)
+        CHECK((int)(m - (n + 7 + 1)) == k && api_ids[m - 1] == 1 + '{');
+        sb_free(&text);
+        cr.tool_choice = TOOL_AUTO;
+        free(pool);
+    }
+    eng.gemma4 = 0, eng.qwen35 = 1;
+}
+
+static void test_gemma4_calls(void) {
+    static ApiToolCall calls[API_MAX_TOOL_CALLS];
+    ChatRequest cr;
+    const char* err = NULL;
+    JNode* pool = api_chat_parse_pool(G4_TOOLS, strlen(G4_TOOLS), &cr, &err);
+    CHECK(pool != NULL);
+    if (!pool) return;
+    size_t bef = 0;
+    // one call
+    const char* c1 = "<|tool_call>call:get_weather{city:<|\"|>Lima<|\"|>}<tool_call|>";
+    int n = api_parse_tool_calls_gemma(pool, &cr, c1, strlen(c1), calls, API_MAX_TOOL_CALLS, &bef);
+    int ok1 = n == 1 && !strcmp(calls[0].name, "get_weather") && calls[0].arguments.p &&
+              !strcmp(calls[0].arguments.p, "{\"city\":\"Lima\"}") && bef == 0;
+    if (!ok1) printf("DBG parse1 n=%d bef=%zu name=%s args=%s\n", n, bef, n ? calls[0].name : "",
+                     n && calls[0].arguments.p ? calls[0].arguments.p : "(null)");
+    CHECK(ok1);
+    api_free_tool_calls(calls, n);
+    // text before the calls is the content; two calls, with an object and an array
+    const char* c2 = "Sure.<|tool_call>call:get_weather{city:<|\"|>A, B<|\"|>,days:3,opts:{u:true,n:null},"
+                     "tags:[<|\"|>x<|\"|>,1]}<tool_call|><|tool_call>call:get_weather{city:<|\"|>C<|\"|>}<tool_call|>";
+    bef = 0;
+    n = api_parse_tool_calls_gemma(pool, &cr, c2, strlen(c2), calls, API_MAX_TOOL_CALLS, &bef);
+    int ok2 = n == 2 && bef == 5 && calls[0].arguments.p &&
+              !strcmp(calls[0].arguments.p, "{\"city\":\"A, B\",\"days\":3,\"opts\":{\"u\":true,\"n\":null},\"tags\":[\"x\",1]}") &&
+              calls[1].arguments.p && !strcmp(calls[1].arguments.p, "{\"city\":\"C\"}");
+    if (!ok2) printf("DBG parse2 n=%d bef=%zu a0=%s a1=%s\n", n, bef, n ? calls[0].arguments.p : "",
+                     n > 1 ? calls[1].arguments.p : "");
+    CHECK(ok2);
+    api_free_tool_calls(calls, n);
+    // not calls: an unoffered tool, a cut call, trailing text
+    const char* c3 = "<|tool_call>call:nope{x:1}<tool_call|>";
+    CHECK(api_parse_tool_calls_gemma(pool, &cr, c3, strlen(c3), calls, API_MAX_TOOL_CALLS, &bef) == 0);
+    const char* c4 = "<|tool_call>call:get_weather{city:<|\"|>Lima<|\"|>}";
+    CHECK(api_parse_tool_calls_gemma(pool, &cr, c4, strlen(c4), calls, API_MAX_TOOL_CALLS, &bef) == 0);
+    const char* c5 = "<|tool_call>call:get_weather{city:<|\"|>Lima<|\"|>}<tool_call|> and more";
+    CHECK(api_parse_tool_calls_gemma(pool, &cr, c5, strlen(c5), calls, API_MAX_TOOL_CALLS, &bef) == 0);
+    // parallel_tool_calls false: the first only
+    n = api_parse_tool_calls_gemma(pool, &cr, c2, strlen(c2), calls, 1, &bef);
+    CHECK(n == 1 && calls[0].arguments.p &&
+          !strcmp(calls[0].arguments.p, "{\"city\":\"A, B\",\"days\":3,\"opts\":{\"u\":true,\"n\":null},\"tags\":[\"x\",1]}"));
+    api_free_tool_calls(calls, n);
+    free(pool);
+}
+
 int main(int argc, char** argv) {
 #ifndef GARLIC_27B
     if (argc > 1) snprintf(conv_prefix, sizeof(conv_prefix), "%s/api_run_test_conv", argv[1]);
@@ -3377,6 +3581,8 @@ int main(int argc, char** argv) {
     api_park_disk = 0;   // (the tests before the files' own: as without the files; those turn them on, park_files)
     test_utf8();
     test_llama_calls();
+    test_gemma4_prompt();
+    test_gemma4_calls();
     for (spec_on = 0; spec_on <= 1; spec_on++) {
         test_completion();
         test_length();

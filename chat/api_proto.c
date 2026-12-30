@@ -1358,6 +1358,121 @@ static int l3_add_call(const JNode* jpool, int root, ApiToolCall* tc) {
     return tc->arguments.oom ? -1 : 0;
 }
 
+// ---- Gemma 4 tool calls (docs/gemma4/NOTES.md) -------------------------------------------------------------------
+// The model writes: <|tool_call>call:NAME{key:value,...}<tool_call|> ... Strings are <|"|>text<|"|> (so the closing
+// brace of a string never counts), objects {key:value,...} with bare keys, arrays [...], numbers / true / false /
+// null as they read. Converted to JSON for ApiToolCall.arguments.
+static const char* g4_value_json(const char* p, const char* end, Sb* out) {
+    if (p >= end) return NULL;
+    if (*p == '{') {
+        sb_add(out, "{", 1), p++;
+        for (int first = 1;; first = 0) {
+            while (p < end && (*p == ' ' || *p == '\n')) p++;
+            if (p >= end) return NULL;
+            if (*p == '}') {
+                sb_add(out, "}", 1);
+                return p + 1;
+            }
+            if (!first) sb_add(out, ",", 1);
+            const char* k = p;
+            while (p < end && *p != ':' && *p != '}' && *p != ',') p++;
+            if (p >= end || *p != ':') return NULL;
+            sb_json_str(out, k, (size_t)(p - k));
+            sb_add(out, ":", 1);
+            p = g4_value_json(p + 1, end, out);
+            if (!p) return NULL;
+            while (p < end && (*p == ' ' || *p == '\n')) p++;
+            if (p < end && *p == ',') {
+                p++;
+                continue;
+            }
+            if (p < end && *p == '}') {
+                sb_add(out, "}", 1);
+                return p + 1;
+            }
+            return NULL;
+        }
+    }
+    if (*p == '[') {
+        sb_add(out, "[", 1), p++;
+        for (int first = 1;; first = 0) {
+            while (p < end && (*p == ' ' || *p == '\n')) p++;
+            if (p >= end) return NULL;
+            if (*p == ']') { sb_add(out, "]", 1); return p + 1; }
+            if (!first) sb_add(out, ",", 1);
+            p = g4_value_json(p, end, out);
+            if (!p) return NULL;
+            while (p < end && (*p == ' ' || *p == '\n')) p++;
+            if (p < end && *p == ',') { p++; continue; }
+            if (p < end && *p == ']') { sb_add(out, "]", 1); return p + 1; }
+            return NULL;
+        }
+    }
+    if (end - p >= 5 && !memcmp(p, "<|\"|>", 5)) {   // <|"|>...<|"|> (5 bytes)
+        const char* s = p + 5, *q = s;
+        while (q + 5 <= end && memcmp(q, "<|\"|>", 5)) q++;
+        if (q + 5 > end) return NULL;
+        sb_json_str(out, s, (size_t)(q - s));
+        return q + 5;
+    }
+    const char* s = p;
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n') p++;
+    if (p == s) return NULL;
+    sb_add(out, s, (size_t)(p - s));
+    return p;
+}
+
+int api_parse_tool_calls_gemma(const JNode* pool, const ChatRequest* req, const char* text, size_t len,
+                               ApiToolCall* calls, int max_calls, size_t* before) {
+    if (before) *before = len;
+    if (!text || !len || max_calls < 1) return 0;
+    const char* end = text + len, *p = text, *first = NULL;
+    int count = 0;
+    for (;;) {
+        const char* c0 = strstr(p, "<|tool_call>");
+        if (!c0 || c0 >= end) break;
+        if (!first) first = c0;
+        const char* a = c0 + 12;
+        if (end - a < 5 || memcmp(a, "call:", 5)) goto fail;
+        a += 5;
+        const char* nm = a;
+        while (a < end && *a != '{' && *a != ' ' && *a != '\n') a++;
+        size_t nl = (size_t)(a - nm);
+        if (a >= end || *a != '{' || nl == 0 || nl >= sizeof(calls[0].name) || !l3_tool_offered(pool, req, nm, nl))
+            goto fail;
+        memset(&calls[count], 0, sizeof(calls[count]));
+        sb_init(&calls[count].arguments);
+        const char* e = g4_value_json(a, end, &calls[count].arguments);
+        if (!e || calls[count].arguments.oom) {
+            sb_free(&calls[count].arguments);
+            goto fail;
+        }
+        while (e < end && (l3_blanks(*e))) e++;
+        if (end - e < 12 || memcmp(e, "<tool_call|>", 12)) {
+            sb_free(&calls[count].arguments);
+            goto fail;
+        }
+        snprintf(calls[count].id, sizeof(calls[count].id), "call_1");
+        memcpy(calls[count].name, nm, nl);
+        calls[count].name[nl] = 0;
+        count++;
+        p = e + 12;
+        if (count >= max_calls) break;
+    }
+    // anything after the last call but blanks (when the cap was reached, the rest are calls left out): not a reply
+    // that is only calls
+    if (count < max_calls)
+        for (const char* q = first ? p : end; first && q < end; q++)
+            if (!l3_blanks(*q)) goto fail;
+    if (!first) return 0;
+    if (before) *before = (size_t)(first - text);
+    return count;
+fail:
+    for (int i = 0; i < count; i++) sb_free(&calls[i].arguments);
+    if (before) *before = len;
+    return 0;
+}
+
 int api_parse_tool_calls_llama(const JNode* pool, const ChatRequest* req, const char* text, size_t len,
                                ApiToolCall* calls, int max_calls) {
     if (!text || !len || max_calls < 1) return 0;

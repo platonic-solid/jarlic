@@ -7,7 +7,7 @@ static int load_index(Engine* e, const char* dir) {
     snprintf(path, sizeof(path), "%s/model.idx", dir);
     uint8_t* d = read_file(path, &size);
     if (!d || size < 192 || (memcmp(d, "PMDL", 4) && memcmp(d, "PMQ5", 4) && memcmp(d, "PMT5", 4) &&
-                            memcmp(d, "PML1", 4))) {
+                            memcmp(d, "PML1", 4) && memcmp(d, "PMG4", 4))) {
         free(d);
         fail(e, "cannot read %s", path);
         return -1;
@@ -16,8 +16,9 @@ static int load_index(Engine* e, const char* dir) {
     for (size_t i = 0; i < size; i++) e->idx_hash = (e->idx_hash ^ d[i]) * 0x100000001b3ull;
     e->t27 = !memcmp(d, "PMT5", 4);   // (Ternary Bonsai 2.5 27B: a Qwen3.5 shape, engine_t27.inc)
     e->llama = !memcmp(d, "PML1", 4);   // (Jarlic: Llama, pc/convert_llama.py)
+    e->gemma4 = !memcmp(d, "PMG4", 4);  // (Jarlic: Gemma 4, pc/convert_gemma4.py)
     e->qwen35 = !memcmp(d, "PMQ5", 4) || e->t27;
-    if (size < (e->t27 ? 256u : (e->qwen35 || e->llama) ? 224u : 192u)) {   // (the header's part after the first 192 bytes)
+    if (size < (e->t27 || e->gemma4 ? 256u : (e->qwen35 || e->llama) ? 224u : 192u)) {   // (the header's part after the first 192 bytes)
         free(d);
         fail(e, "model.idx: cut short (%u bytes)", (unsigned)size);
         return -1;
@@ -105,6 +106,30 @@ static int load_index(Engine* e, const char* dir) {
         e->rope_orig = x[7];
         e->full_mask = e->n_layers >= 64 ? ~0ull : (1ull << e->n_layers) - 1;
         rec0 = 224;
+    } else if (e->gemma4) {   // "<16I" after the header (pc/convert_gemma4.py): hd_s, hd_f, window, ple_dim, sliding
+        // mask (low, high), n_shared, producer sliding | producer full << 8, softcap, embed_scale, ple_scale,
+        // rope theta of the full layers, rotated pairs of p-RoPE, 0, 0, 0 (floats as bit patterns)
+        uint32_t x[16];
+        memcpy(x, d + 192, 64);
+        e->g4_hd_s = x[0], e->g4_hd_f = x[1], e->g4_window = x[2], e->g4_ple_dim = x[3];
+        e->g4_slide_mask = x[4] | (uint64_t)x[5] << 32;
+        e->g4_n_shared = x[6], e->g4_prod_s = x[7] & 255, e->g4_prod_f = (x[7] >> 8) & 255;
+        memcpy(&e->g4_softcap, x + 8, 4);
+        memcpy(&e->g4_embed_scale, x + 9, 4);
+        memcpy(&e->g4_ple_scale, x + 10, 4);
+        memcpy(&e->g4_theta_f, x + 11, 4);
+        e->g4_rot_pairs = x[12];
+        e->g4_theta_s = e->rope_theta;
+        e->full_mask = ~e->g4_slide_mask & (e->n_layers >= 64 ? ~0ull : (1ull << e->n_layers) - 1);
+        e->rope_dim = e->g4_hd_f;
+        e->head_dim = e->g4_hd_f;   // the largest of the two: e->attn, e->qkv and the part buffer are sized for it
+        rec0 = 256;
+        if (e->n_layers > 64 || e->g4_hd_s != 256 || e->g4_hd_f != 512 || !e->g4_window || e->g4_window % 64 ||
+            e->g4_n_shared > e->n_layers || e->g4_prod_s >= e->n_layers || e->g4_prod_f >= e->n_layers) {
+            free(d);
+            fail(e, "model.idx: not a Gemma 4 index this engine reads");
+            return -1;
+        }
     } else {
         e->rope_dim = e->head_dim;
         e->full_mask = 0xFFFFFFFFu;
@@ -124,8 +149,13 @@ static int load_index(Engine* e, const char* dir) {
         fail(e, "out of memory (model.idx: the layers)");
         return -1;
     }
-    uint32_t b = 2;
+    uint32_t b = e->gemma4 ? 5 : 2;   // (Gemma 4: embed, final_norm, ple_table, ple_model_proj, ple_proj_norm)
     for (uint32_t i = 0; i < e->n_layers; i++) {   // full attention 8 tensors per layer, DeltaNet 10, Llama 6
+        if (e->gemma4) {   // Gemma 4: 17 records a layer, 14 from the first KV-sharing consumer on (no k, k_norm, v)
+            e->layer_base[i] = b;
+            b += i >= e->n_layers - e->g4_n_shared ? 14 : 17;
+            continue;
+        }
         e->layer_base[i] = b;
         b += e->llama ? 6 : (e->full_mask >> i & 1) ? 8 : e->gdn_n;
     }

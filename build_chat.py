@@ -46,6 +46,7 @@ B27 = "--27b" in sys.argv
 DUAL = "--dual" in sys.argv
 LLAMA_ARG = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--llama=")), None)
 LLAMA = "--llama" in sys.argv or LLAMA_ARG is not None   # Jarlic: a Llama model (chat/assets_llama[_<variant>])
+GEMMA4 = "--gemma4" in sys.argv   # Jarlic: Gemma 4 E4B (chat/assets_gemma4: kernels.bin, model.idx "PMG4", tokenizer)
 if DUAL and (B27 or "--4b" in sys.argv):
     sys.exit("--dual is the package with the 9B and the 27B: not with --27b or --4b")
 if "--4b" in sys.argv:
@@ -74,6 +75,9 @@ if LLAMA:   # Jarlic: its own title, beside the Garlic apps; assets_llama = kern
         TID, SFX = {"1b": ("PSAI00011", "11"), "8b": ("PSAI00012", "12")}.get(LLAMA_ARG, ("PSAI00012", "12"))
         TITLE, TITLE_ID, SUFFIX = f"Jarlic Llama {LLAMA_ARG} test", TID, SFX
         REMOTE = f"/data/pkg/Jarlic-Llama-{LLAMA_ARG}-test.pkg"
+if GEMMA4:   # Jarlic: the Gemma 4 clove's own title, beside the Llama and Garlic apps
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Jarlic Gemma test", "0.1", "PSAI00013", "13"
+    REMOTE = "/data/pkg/Jarlic-Gemma-test.pkg"
 FULL = "--full" in sys.argv
 # Flexible memory declared in the program (MiB), or None for the kernel's defaults (448 MiB flexible, no extended
 # memory). The 9B keeps the 448 MiB it always had: the dictation's weights (Parakeet or Nemotron, ~339 MiB), which
@@ -298,8 +302,8 @@ def main():
                     ignore=shutil.ignore_patterns("__pycache__", *(NOT_27B if B27 else [])))
     # the 9B: kernels.bin (chat_lab.cl), model.idx, mtp.idx; the 4B: model.idx (its kernels.bin is chat/assets');
     # the 27B: kernels.bin (q27.cl), model.idx
-    for f in (ROOT / "chat" / ("assets_4b" if "--4b" in sys.argv else "assets_27b" if B27 else LLAMA_ASSETS if LLAMA
-                                 else "assets_9b")).iterdir():
+    for f in (ROOT / "chat" / ("assets_4b" if "--4b" in sys.argv else "assets_27b" if B27 else
+                                 "assets_gemma4" if GEMMA4 else LLAMA_ASSETS if LLAMA else "assets_9b")).iterdir():
         shutil.copy(f, PKGDIR / "assets" / f.name)
     if DUAL:   # the 27B's own files, where its program looks in this package (chat/main.c DUAL_ASSETS_27B)
         (PKGDIR / "assets" / "27b").mkdir()

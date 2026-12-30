@@ -148,9 +148,11 @@ static void one(const char* path) {
         printf("%s: %s\n", path, e.error);
         return;
     }
-    int t27 = e.t27;
-    uint32_t n_layers = e.n_layers, n_tensors = e.n_tensors, rec0 = t27 ? 256 : e.qwen35 ? 224 : 192, used = 2;
-    for (uint32_t i = 0; i < n_layers; i++) used += (e.full_mask >> i & 1) ? 8 : e.gdn_n;
+    int t27 = e.t27, gemma4 = e.gemma4, llama = e.llama;
+    uint32_t n_layers = e.n_layers, n_tensors = e.n_tensors;
+    uint32_t rec0 = t27 || gemma4 ? 256 : e.qwen35 || llama ? 224 : 192, used = gemma4 ? 5 : 2;
+    for (uint32_t i = 0; i < n_layers; i++)
+        used += gemma4 ? (i >= n_layers - e.g4_n_shared ? 14 : 17) : llama ? 6 : (e.full_mask >> i & 1) ? 8 : e.gdn_n;
     uint32_t ext_recs = e.ext_recs, mtp_recs = e.mtp_recs;
     uint64_t ext_end = e.ext_off + e.ext_size;
     char wpath[129];

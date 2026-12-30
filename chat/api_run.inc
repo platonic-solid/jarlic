@@ -160,8 +160,8 @@ static size_t api_utf8_whole(const uint8_t* p, size_t n) {
 
 // Where a "<tool_call>" that may still be coming begins at the end of p (n bytes), or n: text before it can be sent.
 static size_t api_tool_prefix(const char* p, size_t n) {
-    static const char tag[] = "<tool_call>";
-    size_t start = n > sizeof(tag) - 1 ? n - (sizeof(tag) - 1) : 0;
+    const char* tag = eng.gemma4 ? "<|tool_call>" : "<tool_call>";
+    size_t start = n > strlen(tag) ? n - strlen(tag) : 0;
     for (size_t i = start; i < n; i++)
         if (p[i] == '<' && !memcmp(p + i, tag, n - i)) return i;
     return n;
@@ -594,8 +594,640 @@ static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think
     return n;
 }
 
+
+static int api_g4_open;   // (api_prompt_gemma4: the conversation ends inside a model turn: no <|turn>model)
+
+// ---- Jarlic: the Gemma 4 chat template (docs/gemma4/NOTES.md; google/gemma-4-E4B-it chat_template.jinja) ----------
+// <bos> [<|turn>system\n{text}[<|tool>declaration:NAME{...}<tool|>...]<turn|>\n]
+// <|turn>user\n{text}<turn|>\n  <|turn>model\n{text}<|tool_call>call:NAME{k:v,...}<tool_call|><turn|>\n ...
+// Tool results: <|tool_response>response:NAME{value:<|"|>content<|"|>}<tool_response|> inside the model turn; the
+// answer then continues that turn (api_turn adds nothing). Otherwise api_turn adds <|turn>model\n. No thinking.
+// Special tokens are ids (the tokenizer encodes plain text only): <|"|> 52 quotes strings, 46/47 tools,
+// 48/49 calls, 50/51 results.
+#define G4_BOS 2u
+#define G4_TOOL 46u
+#define G4_TOOL_END 47u
+#define G4_TCALL 48u
+#define G4_TCALL_END 49u
+#define G4_TRESP 50u
+#define G4_TRESP_END 51u
+#define G4_QUOTE 52u
+#define G4_TURN 105u
+#define G4_TURN_END 106u
+
+static int g4_put(int n, int cap, uint32_t id) {
+    if (n < cap) api_ids[n] = id, n++;
+    return n;
+}
+static int g4_str(int n, int cap, const char* s) { return s ? encode_into(api_ids, n, cap, s) : n; }
+
+// JSON string content (escapes decoded, as json_str_sb does) into ids
+static int g4_raw(int n, int cap, const char* s, size_t len) {
+    Sb t;
+    sb_init(&t);
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] != '\\' || i + 1 >= len) {
+            sb_add(&t, s + i, 1);
+            continue;
+        }
+        char c = s[++i];
+        if (c == 'n') sb_add(&t, "\n", 1);
+        else if (c == 't') sb_add(&t, "\t", 1);
+        else if (c == 'r') sb_add(&t, "\r", 1);
+        else if (c == 'b') sb_add(&t, "\b", 1);
+        else if (c == 'f') sb_add(&t, "\f", 1);
+        else if (c == 'u' && i + 4 < len) {
+            unsigned cp = 0;
+            int ok = 1;
+            for (int j = 0; j < 4; j++) {
+                char h = s[i + 1 + j];
+                int v = h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : -1;
+                if (v < 0) ok = 0;
+                else cp = cp << 4 | (unsigned)v;
+            }
+            if (!ok) {
+                sb_add(&t, "u", 1);
+                continue;
+            }
+            i += 4;
+            char u[4];
+            size_t ul = 0;
+            if (cp < 0x80) u[ul++] = (char)cp;
+            else if (cp < 0x800) u[ul++] = (char)(0xC0 | cp >> 6), u[ul++] = (char)(0x80 | (cp & 63));
+            else u[ul++] = (char)(0xE0 | cp >> 12), u[ul++] = (char)(0x80 | ((cp >> 6) & 63)),
+                 u[ul++] = (char)(0x80 | (cp & 63));
+            sb_add(&t, u, ul);
+        } else sb_add(&t, &c, 1);
+    }
+    if (t.oom) {
+        sb_free(&t);
+        api_oom = 1;
+        return cap;
+    }
+    n = g4_str(n, cap, t.p ? t.p : "");
+    sb_free(&t);
+    return n;
+}
+
+// A JSON value in Gemma's syntax: strings <|"|>s<|"|>, objects {key:value,...} (keys quoted when escape_keys),
+// arrays [...], numbers / true / false / null as written.
+static int g4_obj_members(const JNode* pool, int node, int n, int cap, int escape_keys);
+
+static int g4_value(const JNode* pool, int node, int n, int cap, int escape_keys) {
+    const JNode* x = &pool[node];
+    if (x->type == J_NULL) return g4_str(n, cap, "null");
+    if (x->type == J_BOOL) return g4_str(n, cap, x->b ? "true" : "false");
+    if (x->type == J_NUM) return g4_raw(n, cap, x->s, x->slen);
+    if (x->type == J_STR) {
+        Sb t;
+        sb_init(&t);
+        json_str_sb(pool, node, &t);
+        if (t.oom) api_oom = 1;
+        n = g4_put(n, cap, G4_QUOTE);
+        n = g4_str(n, cap, t.p ? t.p : "");
+        n = g4_put(n, cap, G4_QUOTE);
+        sb_free(&t);
+        return n;
+    }
+    if (x->type == J_ARR) {
+        n = g4_str(n, cap, "[");
+        for (int c = x->first, i = 0; c >= 0; c = pool[c].next, i++) {
+            if (i) n = g4_str(n, cap, ",");
+            n = g4_value(pool, c, n, cap, escape_keys);
+        }
+        return g4_str(n, cap, "]");
+    }
+    if (x->type == J_OBJ) {
+        n = g4_str(n, cap, "{");
+        n = g4_obj_members(pool, node, n, cap, escape_keys);
+        return g4_str(n, cap, "}");
+    }
+    return n;
+}
+
+static int g4_obj_members(const JNode* pool, int node, int n, int cap, int escape_keys) {
+    for (int c = pool[node].first, i = 0; c >= 0; c = pool[c].next, i++) {
+        if (i) n = g4_str(n, cap, ",");
+        if (escape_keys) n = g4_put(n, cap, G4_QUOTE);
+        n = g4_raw(n, cap, pool[c].key, pool[c].klen);
+        if (escape_keys) n = g4_put(n, cap, G4_QUOTE);
+        n = g4_str(n, cap, ":");
+        n = g4_value(pool, c, n, cap, escape_keys);
+    }
+    return n;
+}
+
+// A schema type (string or array of strings) uppercased: "string" -> STRING, ["string","null"] -> [<|"|>STRING<|"|>,...]
+static int g4_type_upper(int n, int cap, const JNode* pool, int tnode) {
+    if (tnode < 0) return n;
+    const JNode* t = &pool[tnode];
+    if (t->type == J_STR) {
+        char b[32];
+        size_t l = t->slen < sizeof(b) - 1 ? t->slen : sizeof(b) - 1;
+        for (size_t i = 0; i < l; i++) b[i] = t->s[i] >= 'a' && t->s[i] <= 'z' ? (char)(t->s[i] - 32) : t->s[i];
+        b[l] = 0;
+        return g4_str(n, cap, b);
+    }
+    if (t->type == J_ARR) {   // type: [<|"|>STRING<|"|>, <|"|>NULL<|"|>]
+        n = g4_str(n, cap, "[");
+        for (int c = t->first, i = 0; c >= 0; c = pool[c].next, i++) {
+            if (i) n = g4_str(n, cap, ",");
+            n = g4_put(n, cap, G4_QUOTE);
+            n = g4_type_upper(n, cap, pool, c);
+            n = g4_put(n, cap, G4_QUOTE);
+        }
+        return g4_str(n, cap, "]");
+    }
+    return n;
+}
+
+static int g4_type_is(const JNode* pool, int tnode, const char* up) {
+    if (tnode < 0 || pool[tnode].type != J_STR) return 0;
+    size_t l = strlen(up);
+    if (pool[tnode].slen != l) return 0;
+    for (size_t i = 0; i < l; i++) {
+        char c = pool[tnode].s[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (c != up[i]) return 0;
+    }
+    return 1;
+}
+
+static int g4_key_cmp(const JNode* pool, int a, int b) {   // dictsort of the schema's properties
+    size_t la = pool[a].klen, lb = pool[b].klen, l = la < lb ? la : lb;
+    int r = memcmp(pool[a].key, pool[b].key, l);
+    return r ? r : la < lb ? -1 : la > lb ? 1 : 0;
+}
+
+// required:[<|"|>a<|"|>,<|"|>b<|"|>] (req: J_ARR node of strings)
+static int g4_required(int n, int cap, const JNode* pool, int req) {
+    n = g4_str(n, cap, "required:[");
+    if (req >= 0 && pool[req].type == J_ARR)
+        for (int c = pool[req].first, i = 0; c >= 0; c = pool[c].next, i++) {
+            if (i) n = g4_str(n, cap, ",");
+            n = g4_put(n, cap, G4_QUOTE);
+            if (pool[c].type == J_STR) {
+                Sb t;
+                sb_init(&t);
+                json_str_sb(pool, c, &t);
+                if (t.oom) api_oom = 1;
+                n = g4_str(n, cap, t.p ? t.p : "");
+                sb_free(&t);
+            }
+            n = g4_put(n, cap, G4_QUOTE);
+        }
+    return g4_str(n, cap, "]");
+}
+
+static int g4_params(const JNode* pool, int props, int req, int n, int cap, int filter);
+
+// One schema property: key:{[description:<|"|>..<|"|>][,enum:[..] | ,items:{..} | ,properties:{..},required:[..]]
+// [,nullable:true],type:<|"|>T<|"|>}  (the template's format_parameters)
+static int g4_property(int n, int cap, const JNode* pool, int s) {
+    int comma = 0;
+    n = g4_str(n, cap, "{");
+    int d = json_get(pool, s, "description");
+    if (d >= 0 && pool[d].type == J_STR && pool[d].slen) {
+        n = g4_str(n, cap, "description:");
+        n = g4_put(n, cap, G4_QUOTE);
+        Sb t;
+        sb_init(&t);
+        json_str_sb(pool, d, &t);
+        if (t.oom) api_oom = 1;
+        n = g4_str(n, cap, t.p ? t.p : "");
+        sb_free(&t);
+        n = g4_put(n, cap, G4_QUOTE);
+        comma = 1;
+    }
+    int t = json_get(pool, s, "type");
+    if (g4_type_is(pool, t, "STRING")) {
+        int e = json_get(pool, s, "enum");
+        if (e >= 0 && pool[e].type == J_ARR && pool[e].first >= 0) {
+            if (comma) n = g4_str(n, cap, ",");
+            comma = 1;
+            n = g4_str(n, cap, "enum:");
+            n = g4_value(pool, e, n, cap, 0);
+        }
+    } else if (g4_type_is(pool, t, "ARRAY")) {
+        int it = json_get(pool, s, "items");
+        if (it >= 0 && pool[it].type == J_OBJ && pool[it].first >= 0) {
+            if (comma) n = g4_str(n, cap, ",");
+            comma = 1;
+            n = g4_str(n, cap, "items:{");
+            int ip = json_get(pool, it, "properties"), irq = json_get(pool, it, "required");
+            int itype = json_get(pool, it, "type");
+            int ic = 0;
+            if (ip >= 0 && pool[ip].type == J_OBJ && pool[ip].first >= 0) {   // properties:{...} (dictsort: type before?)
+                n = g4_str(n, cap, "properties:{");
+                n = g4_params(pool, ip, irq, n, cap, 0);
+                n = g4_str(n, cap, "}");
+                ic = 1;
+            }
+            if (irq >= 0 && pool[irq].type == J_ARR && pool[irq].first >= 0) {
+                if (ic) n = g4_str(n, cap, ",");
+                n = g4_required(n, cap, pool, irq);
+                ic = 1;
+            }
+            if (itype >= 0 && pool[itype].type != J_NULL) {
+                if (ic) n = g4_str(n, cap, ",");
+                n = g4_str(n, cap, "type:");
+                n = g4_value(pool, itype, n, cap, 0);
+                // (a string type is quoted by format_argument after upper: type:<|"|>STRING<|"|>)
+            }
+            n = g4_str(n, cap, "}");
+        }
+    }
+    int nl = json_get(pool, s, "nullable");
+    if (nl >= 0 && (pool[nl].type == J_BOOL ? pool[nl].b : pool[nl].type != J_NULL)) {
+        if (comma) n = g4_str(n, cap, ",");
+        comma = 1;
+        n = g4_str(n, cap, "nullable:true");
+    }
+    if (g4_type_is(pool, t, "OBJECT")) {
+        int props = json_get(pool, s, "properties"), rq = json_get(pool, s, "required");
+        if (props >= 0 && pool[props].type == J_OBJ) {
+            if (comma) n = g4_str(n, cap, ",");
+            comma = 1;
+            n = g4_str(n, cap, "properties:{");
+            n = g4_params(pool, props, rq, n, cap, 0);
+            n = g4_str(n, cap, "}");
+        }
+        if (rq >= 0 && pool[rq].type == J_ARR && pool[rq].first >= 0) {
+            if (comma) n = g4_str(n, cap, ",");
+            comma = 1;
+            n = g4_required(n, cap, pool, rq);
+        }
+    }
+    if (comma) n = g4_str(n, cap, ",");
+    n = g4_str(n, cap, "type:");
+    n = g4_put(n, cap, G4_QUOTE);
+    n = g4_type_upper(n, cap, pool, t);
+    n = g4_put(n, cap, G4_QUOTE);
+    return g4_str(n, cap, "}");
+}
+
+// format_parameters: key:{...},key:{...} for each property of `props` (sorted by name), skipping the schema's own
+// keywords when filter (the template's filter_keys)
+static int g4_params(const JNode* pool, int props, int req, int n, int cap, int filter) {
+    (void)req;
+    if (props < 0 || pool[props].type != J_OBJ) return n;
+    int ch[64], m = 0;
+    for (int c = pool[props].first; c >= 0 && m < 64; c = pool[c].next) ch[m++] = c;
+    for (int a = 1; a < m; a++) {
+        int v = ch[a], b = a;
+        while (b > 0 && g4_key_cmp(pool, ch[b - 1], v) > 0) ch[b] = ch[b - 1], b--;
+        ch[b] = v;
+    }
+    int first = 1;
+    for (int i = 0; i < m; i++) {
+        int s = ch[i];
+        if (filter) {
+            static const char* std[] = {"description", "type", "properties", "required", "nullable"};
+            int skip = 0;
+            for (int k = 0; k < 5; k++)
+                if (pool[s].klen == strlen(std[k]) && !memcmp(pool[s].key, std[k], pool[s].klen)) skip = 1;
+            if (skip) continue;
+        }
+        if (!first) n = g4_str(n, cap, ",");
+        first = 0;
+        n = g4_raw(n, cap, pool[s].key, pool[s].klen);
+        n = g4_str(n, cap, ":");
+        n = g4_property(n, cap, pool, s);
+    }
+    return n;
+}
+
+// declaration:NAME{description:<|"|>..<|"|>,parameters:{properties:{..},required:[..],type:<|"|>OBJECT<|"|>}}
+static int g4_declaration(int n, int cap, const JNode* pool, int tool) {
+    int fn = json_get(pool, tool, "function");
+    if (fn < 0 || pool[fn].type != J_OBJ) fn = tool;
+    int nm = json_get(pool, fn, "name");
+    n = g4_str(n, cap, "declaration:");
+    if (nm >= 0 && pool[nm].type == J_STR) n = g4_raw(n, cap, pool[nm].s, pool[nm].slen);
+    n = g4_str(n, cap, "{description:");
+    n = g4_put(n, cap, G4_QUOTE);
+    int d = json_get(pool, fn, "description");
+    if (d >= 0 && pool[d].type == J_STR) {
+        Sb t;
+        sb_init(&t);
+        json_str_sb(pool, d, &t);
+        if (t.oom) api_oom = 1;
+        n = g4_str(n, cap, t.p ? t.p : "");
+        sb_free(&t);
+    }
+    n = g4_put(n, cap, G4_QUOTE);
+    int par = json_get(pool, fn, "parameters");
+    if (par >= 0 && pool[par].type == J_OBJ) {
+        int props = json_get(pool, par, "properties"), rq = json_get(pool, par, "required");
+        int pt = json_get(pool, par, "type");
+        n = g4_str(n, cap, ",parameters:{");
+        int c = 0;
+        if (props >= 0 && pool[props].type == J_OBJ && pool[props].first >= 0) {
+            n = g4_str(n, cap, "properties:{");
+            n = g4_params(pool, props, rq, n, cap, 0);
+            n = g4_str(n, cap, "},");
+            c = 1;
+        }
+        if (rq >= 0 && pool[rq].type == J_ARR && pool[rq].first >= 0) {
+            n = g4_required(n, cap, pool, rq);
+            n = g4_str(n, cap, ",");
+        }
+        n = g4_str(n, cap, "type:");
+        n = g4_put(n, cap, G4_QUOTE);
+        if (pt >= 0) n = g4_type_upper(n, cap, pool, pt);
+        else n = g4_str(n, cap, "OBJECT");
+        n = g4_put(n, cap, G4_QUOTE);
+        (void)c;
+        n = g4_str(n, cap, "}");
+    }
+    return g4_str(n, cap, "}");
+}
+
+// The role a message is read with (system, assistant, tool, user); 0 if it is malformed
+static int g4_role(const JNode* pool, int msg, char* role, size_t cap) {
+    if (msg < 0 || pool[msg].type != J_OBJ) return -1;
+    int r = json_get(pool, msg, "role");
+    if (r < 0 || pool[r].type != J_STR) return -1;
+    Sb rs;
+    sb_init(&rs);
+    json_str_sb(pool, r, &rs);
+    size_t k = rs.n < cap - 1 ? rs.n : cap - 1;
+    if (rs.p) memcpy(role, rs.p, k);
+    role[rs.p ? k : 0] = 0;
+    sb_free(&rs);
+    api_role(role);
+    return 0;
+}
+
+static int api_prompt_gemma4(const JNode* pool, const ChatRequest* cr, int* think_switch, int* tool_turn) {
+    const int cap = API_IDS - API_TAIL;
+    int has_tools = cr->n_tools > 0 && cr->tool_choice != TOOL_NONE;
+    int n = 0;
+    *think_switch = -1;
+    *tool_turn = 0;
+    api_sys_end = 0;
+    api_g4_open = 0;
+    api_ids[n++] = G4_BOS;
+    int m = pool[cr->messages].first;
+    // the system block: with a system/developer first message, or tools (the template's condition)
+    Sb sys;
+    sb_init(&sys);
+    int is_sys = 0;
+    if (m >= 0) {
+        char role[16] = "user";
+        if (g4_role(pool, m, role, sizeof(role)) == 0 && api_role_is(role, "system")) {
+            Sb own;
+            sb_init(&own);
+            if (api_message(pool, m, role, sizeof(role), &own) != 0) {
+                sb_free(&own);
+                sb_free(&sys);
+                return -1;
+            }
+            api_trim(&own);
+            if (own.p && !own.oom) sb_add(&sys, own.p, own.n);
+            if (own.oom || sys.oom) {
+                sb_free(&own);
+                sb_free(&sys);
+                return -4;
+            }
+            sb_free(&own);
+            is_sys = 1;
+            m = pool[m].next;
+        }
+    }
+    if (is_sys || has_tools) {
+        n = g4_put(n, cap, G4_TURN);
+        n = g4_str(n, cap, "system\n");
+        n = g4_str(n, cap, sys.p ? sys.p : "");
+        if (has_tools)
+            for (int c = pool[cr->tools].first; c >= 0; c = pool[c].next) {
+                n = g4_put(n, cap, G4_TOOL);
+                n = g4_declaration(n, cap, pool, c);
+                n = g4_put(n, cap, G4_TOOL_END);
+            }
+        n = g4_put(n, cap, G4_TURN_END);
+        n = g4_str(n, cap, "\n");
+        api_sys_end = n;
+    }
+    sb_free(&sys);
+    char cid[16][40], cnm[16][64];
+    int n_cid = 0, prev_assistant = 0, prev_type = 0;   // prev_type: 0 none, 2 tool response, 3 tool call
+    while (m >= 0) {
+        char role[16] = "user";
+        if (g4_role(pool, m, role, sizeof(role)) != 0) return -1;
+        Sb content;
+        sb_init(&content);
+        int ok = api_message(pool, m, role, sizeof(role), &content) == 0;
+        if (content.oom) {
+            sb_free(&content);
+            return -4;
+        }
+        if (!ok) {
+            sb_free(&content);
+            return -1;
+        }
+        api_trim(&content);
+        int is_tool = api_role_is(role, "tool"), assistant = api_role_is(role, "assistant");
+        if (is_tool) {
+            // <|tool_response>response:NAME{value:<|"|>content<|"|>}<tool_response|>  (NAME from the call's id)
+            char nm[72] = "unknown";
+            int idn = json_get(pool, m, "tool_call_id");
+            if (idn >= 0 && pool[idn].type == J_STR) {
+                Sb idb;
+                sb_init(&idb);
+                json_str_sb(pool, idn, &idb);
+                if (!idb.oom && idb.p)
+                    for (int i = 0; i < n_cid; i++)
+                        if (strlen(cid[i]) == idb.n && !memcmp(cid[i], idb.p, idb.n)) {
+                            snprintf(nm, sizeof(nm), "%s", cnm[i]);
+                            break;
+                        }
+                sb_free(&idb);
+            } else {
+                int nn = json_get(pool, m, "name");
+                if (nn >= 0 && pool[nn].type == J_STR) snprintf(nm, sizeof(nm), "%.60s", pool[nn].s);
+            }
+            n = g4_put(n, cap, G4_TRESP);
+            n = g4_str(n, cap, "response:");
+            n = g4_str(n, cap, nm);
+            n = g4_str(n, cap, "{value:");
+            n = g4_put(n, cap, G4_QUOTE);
+            n = g4_str(n, cap, content.p ? content.p : "");
+            n = g4_put(n, cap, G4_QUOTE);
+            n = g4_str(n, cap, "}");
+            n = g4_put(n, cap, G4_TRESP_END);
+            prev_type = 2;
+            *tool_turn = 1;
+            int nx = pool[m].next;
+            if (nx < 0) {
+                // end of the conversation with a tool result: the model continues the same turn (no <turn|>,
+                // no <|turn>model: the template's add_generation_prompt writes nothing)
+                sb_free(&content);
+                break;
+            }
+            char nr[16] = "user";
+            g4_role(pool, nx, nr, sizeof(nr));
+            if (!api_role_is(nr, "tool")) {
+                n = g4_put(n, cap, G4_TURN_END);
+                n = g4_str(n, cap, "\n");
+                prev_type = 0;
+            }
+            sb_free(&content);
+            m = nx;
+            continue;
+        }
+        if (assistant) {
+            if (!prev_assistant) {
+                n = g4_put(n, cap, G4_TURN);
+                n = g4_str(n, cap, "model\n");
+            }
+            n = g4_str(n, cap, content.p ? content.p : "");
+            n_cid = 0;
+            int n_calls = 0;
+            int tcs = json_get(pool, m, "tool_calls");
+            if (tcs >= 0 && pool[tcs].type == J_ARR) {
+                for (int c = pool[tcs].first; c >= 0; c = pool[c].next) {
+                    int fn = json_get(pool, c, "function");
+                    if (fn < 0 || pool[fn].type != J_OBJ) fn = c;
+                    int nm = json_get(pool, fn, "name");
+                    if (nm < 0 || pool[nm].type != J_STR) {
+                        sb_free(&content);
+                        return -3;
+                    }
+                    Sb tname;
+                    sb_init(&tname);
+                    json_str_sb(pool, nm, &tname);
+                    if (tname.oom) {
+                        sb_free(&tname);
+                        sb_free(&content);
+                        return -4;
+                    }
+                    n = g4_put(n, cap, G4_TCALL);
+                    n = g4_str(n, cap, "call:");
+                    n = g4_str(n, cap, tname.p ? tname.p : "");
+                    n = g4_str(n, cap, "{");
+                    int argsn = json_get(pool, fn, "arguments");
+                    int root = -1;
+                    JNode* jp = NULL;
+                    if (argsn >= 0 && pool[argsn].type == J_STR) {
+                        Sb ab;   // (OpenAI: arguments is a JSON string: its content is the object)
+                        sb_init(&ab);
+                        json_str_sb(pool, argsn, &ab);
+                        if (!ab.oom && ab.p) {
+                            jp = json_parse_grow(ab.p, ab.n, 256, &root);
+                            if (jp && jp[root].type == J_OBJ) n = g4_obj_members(jp, root, n, cap, 0);
+                        }
+                        sb_free(&ab);
+                    } else if (argsn >= 0 && pool[argsn].type == J_OBJ) {
+                        n = g4_obj_members(pool, argsn, n, cap, 0);
+                    }
+                    if (jp) free(jp);
+                    n = g4_str(n, cap, "}");
+                    n = g4_put(n, cap, G4_TCALL_END);
+                    // remember the call id for the tool responses
+                    if (n_cid < 16 && tname.p) {
+                        snprintf(cid[n_cid], sizeof(cid[0]), "%s", tname.p);
+                        int idn = json_get(pool, c, "id");
+                        if (idn >= 0 && pool[idn].type == J_STR) {
+                            Sb ib;
+                            sb_init(&ib);
+                            json_str_sb(pool, idn, &ib);
+                            if (!ib.oom && ib.p && ib.n < sizeof(cid[0]))
+                                memcpy(cid[n_cid], ib.p, ib.n), cid[n_cid][ib.n] = 0;
+                            sb_free(&ib);
+                        }
+                        snprintf(cnm[n_cid], sizeof(cnm[0]), "%s", tname.p);
+                        n_cid++;
+                    }
+                    n_calls++;
+                    sb_free(&tname);
+                }
+            }
+            int nx = pool[m].next;
+            char nr[16] = "user";
+            if (nx >= 0) g4_role(pool, nx, nr, sizeof(nr));
+            int next_is_tool = nx >= 0 && api_role_is(nr, "tool");
+            int next_is_assistant = nx < 0 || (!next_is_tool && api_role_is(nr, "assistant"));
+            if (n_calls > 0 && next_is_tool) {
+                prev_type = 3;
+                prev_assistant = 1;   // (the responses follow; prev_assistant cleared when a non-tool message comes)
+                sb_free(&content);
+                m = nx;
+                continue;
+            }
+            if (n_calls > 0) {   // calls with no tool responses after them: <|tool_response> prompts the answer
+                if (!next_is_assistant) {
+                    n = g4_put(n, cap, G4_TRESP);
+                    prev_type = 3;
+                } else {
+                    prev_type = 0;
+                }
+                prev_assistant = 0;
+                sb_free(&content);
+                m = nx;
+                continue;
+            }
+            if (!next_is_assistant) {
+                n = g4_put(n, cap, G4_TURN_END);
+                n = g4_str(n, cap, "\n");
+            }
+            prev_type = 0;
+            prev_assistant = 1;
+            sb_free(&content);
+            m = nx;
+            continue;
+        }
+        // user (or anything else)
+        if (!api_role_is(role, "user")) {
+            sb_free(&content);
+            return -1;
+        }
+        n = g4_put(n, cap, G4_TURN);
+        n = g4_str(n, cap, "user\n");
+        n = g4_str(n, cap, content.p ? content.p : "");
+        n = g4_put(n, cap, G4_TURN_END);
+        n = g4_str(n, cap, "\n");
+        prev_assistant = 0;
+        prev_type = 0;
+        sb_free(&content);
+        m = pool[m].next;
+    }
+    if (api_oom) return -4;
+    if (n >= cap) return -2;
+    api_g4_open = prev_type == 2 || prev_type == 3;
+    return n;
+}
+
+// api_turn for Gemma 4: <|turn>model\n (the generation prompt) unless the conversation ends with a tool response or
+// a call (then the answer continues in the same model turn); tool_choice required / named: the reply begins with
+// the call (<|tool_call>call:NAME{ ...)
+static int api_turn_gemma4(int n, const ChatRequest* cr, Sb* forced, int* head) {
+    // the caller knows whether a header is needed via prev_type? It is not passed: recompute is complex; instead the
+    // prompt builder records it in api_g4_open (1: the conversation ends inside a model turn: no header).
+    *head = n;
+    if (api_g4_open) return n;
+    api_ids[n++] = G4_TURN;
+    n = encode_into(api_ids, n, API_IDS, "model\n");
+    *head = n;
+    if (cr->n_tools > 0 && (cr->tool_choice == TOOL_REQUIRED || cr->tool_choice == TOOL_NAMED)) {
+        if (n < API_IDS) api_ids[n++] = G4_TCALL;
+        sb_str(forced, "<|tool_call>");
+        n = encode_into(api_ids, n, API_IDS, "call:");
+        sb_str(forced, "call:");
+        if (cr->tool_choice == TOOL_NAMED) {
+            n = encode_into(api_ids, n, API_IDS, cr->tool_name);
+            n = encode_into(api_ids, n, API_IDS, "{");
+            sb_str(forced, cr->tool_name);
+            sb_str(forced, "{");
+        }
+        if (api_oom) return n;
+    }
+    return n;
+}
+
 static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switch, int* tool_turn) {
     if (eng.llama) return api_prompt_llama(pool, cr, think_switch, tool_turn);   // (Jarlic)
+    if (eng.gemma4) return api_prompt_gemma4(pool, cr, think_switch, tool_turn);   // (Jarlic)
     const int cap = API_IDS - API_TAIL;   // where the messages must end
     int has_tools = cr->n_tools > 0 && cr->tool_choice != TOOL_NONE;
     int n = 0, i = 0, query = -1;
@@ -736,6 +1368,7 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
 // does, enable_thinking=false), then the start of the call that tool_choice asks for (also in *forced). *head is
 // where the turn's "assistant\n" ends (the state worth keeping, see the top of this file). Returns the number of ids.
 static int api_turn(int n, int think, const ChatRequest* cr, Sb* forced, int* head) {
+    if (eng.gemma4) return api_turn_gemma4(n, cr, forced, head);   // Jarlic: Gemma 4 (no thinking)
     if (eng.llama) {   // Jarlic: <|start_header_id|>assistant<|end_header_id|>\n\n (no thought block)
         api_ids[n++] = L3_HDR;
         n = encode_into(api_ids, n, API_IDS, "assistant");
@@ -1428,7 +2061,10 @@ static void api_job(ApiJob* job) {
                 break;
             }
             int nb;
-            if (has_tools && !eng.llama && (t == TOOL_CALL || t == TOOL_CALL_END)) {   // (special tokens: their text, to be read)
+            if (has_tools && eng.gemma4 && (t == G4_TCALL || t == G4_TCALL_END)) {   // Gemma 4's call markers
+                bytes = (const uint8_t*)(t == G4_TCALL ? "<|tool_call>" : "<tool_call|>");
+                nb = t == G4_TCALL ? 12 : 12;
+            } else if (has_tools && !eng.llama && !eng.gemma4 && (t == TOOL_CALL || t == TOOL_CALL_END)) {   // (special tokens: their text, to be read)
                 bytes = (const uint8_t*)(t == TOOL_CALL ? "<tool_call>" : "</tool_call>");
                 nb = t == TOOL_CALL ? 11 : 12;
             } else {
@@ -1450,7 +2086,7 @@ static void api_job(ApiJob* job) {
             }
 #endif
             if (has_tools && !in_call && pend.n) {
-                const char* call = strstr(pend.p, "<tool_call>");
+                const char* call = strstr(pend.p, eng.gemma4 ? "<|tool_call>" : "<tool_call>");
                 if (call) {   // the text before the call goes out (without the blank line); the call is read at the end
                     size_t before_call = api_trim_end(pend.p, (size_t)(call - pend.p));
                     api_lp.at_call = 1;
@@ -1535,7 +2171,23 @@ static void api_job(ApiJob* job) {
                                              cr.parallel_tool_calls ? API_MAX_TOOL_CALLS : 1);
         free(pool);
         for (int i = 0; i < n_calls; i++) snprintf(calls[i].id, sizeof(calls[i].id), "call_%s_%d", id + 9, i + 1);
-    } else if (has_tools && !strcmp(finish, "stop") && text.p && strstr(text.p, "<tool_call>")) {
+    } else if (has_tools && !strcmp(finish, "stop") && text.p && eng.gemma4 && strstr(text.p, "<|tool_call>")) {
+        // Gemma 4: <|tool_call>call:NAME{...}<tool_call|> (the text before the first call is the content)
+        ChatRequest again;
+        pool = api_chat_parse_pool(job->body, job->body_len, &again, &err);
+        size_t bef = text.n;
+        n_calls = api_parse_tool_calls_gemma(pool, pool ? &again : NULL, text.p, text.n, calls,
+                                             cr.parallel_tool_calls ? API_MAX_TOOL_CALLS : 1, &bef);
+        free(pool);
+        if (n_calls > 0) {
+            size_t te = bef;
+            while (te && (text.p[te - 1] == ' ' || text.p[te - 1] == '\n' || text.p[te - 1] == '\t' ||
+                          text.p[te - 1] == '\r'))
+                te--;
+            sb_add(&before, text.p, te);
+        }
+        for (int i = 0; i < n_calls; i++) snprintf(calls[i].id, sizeof(calls[i].id), "call_%s_%d", id + 9, i + 1);
+    } else if (has_tools && !strcmp(finish, "stop") && text.p && !eng.gemma4 && strstr(text.p, "<tool_call>")) {
         // the tools' schemas say which arguments are not strings (without them, out of memory: all are text)
         ChatRequest again;
         pool = api_chat_parse_pool(job->body, job->body_len, &again, &err);
@@ -1556,7 +2208,7 @@ static void api_job(ApiJob* job) {
         if (!client_gone && !error) {
             // what was held back: text that looked like the start of a call (or a call that could not be read)
             if (!n_calls && in_call && text.p) {
-                const char* call = strstr(text.p, "<tool_call>");
+                const char* call = strstr(text.p, eng.gemma4 ? "<|tool_call>" : "<tool_call>");
                 size_t from = call ? (size_t)(call - text.p) : text.n;
                 sb_add(&pend, text.p + from, text.n - from);
                 api_lp.base = from;

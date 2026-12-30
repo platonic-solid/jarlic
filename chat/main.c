@@ -51,9 +51,14 @@
 #define L3_HDR_END 128007u  // <|end_header_id|>
 #define L3_EOM 128008u      // <|eom_id|> (the end of a tool-call message)
 #define L3_EOT 128009u      // <|eot_id|>
+// Jarlic: Gemma 4 chat template tokens (model.idx "PMG4", its tokenizer's ids; docs/gemma4/NOTES.md)
+#define G4_TURN 105u        // <|turn>
+#define G4_TURN_END 106u    // <turn|>
+#define G4_THINK 98u        // <|think|> (not used: no thinking in the clove)
 #define REPLY_END(t) (eng.llama ? ((t) == L3_EOT || (t) == L3_EOM || (t) == eng.eos || (t) == eng.eos2) \
                                 : ((t) == IM_END || (t) == eng.eos2))
 #define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" \
+                    : eng.gemma4 ? "Gemma-4-E4B" \
                     : eng.llama ? (eng.hidden >= 4096 ? "Llama-3.1-8B" : eng.hidden >= 3072 ? "Llama-3.2-3B" \
                                                               : "Llama-3.2-1B") \
                     : eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") : "Qwen3-4B")
@@ -882,6 +887,24 @@ static int system_ids(uint32_t* ids, int max) {
     const char* text = set_prompt == 1 ? own_prompt : set_prompt == 2 ? "" : SYSTEM_PROMPT_TEXT;
     if (!text[0]) return 0;
     int n = 0;
+    if (eng.gemma4) {   // Jarlic: Gemma 4 chat template: <bos> [<|turn>system\n{text}<turn|>\n] (no thinking, no tools)
+        ids[n++] = 2;   // <bos>
+        if (set_prompt == 2) return n;   // no instructions: the template writes no system turn
+        size_t len = strlen(text);       // (the template trims the system text)
+        while (len && (text[0] == ' ' || text[0] == '\n' || text[0] == '\t' || text[0] == '\r')) text++, len--;
+        while (len && (text[len - 1] == ' ' || text[len - 1] == '\n' || text[len - 1] == '\t' || text[len - 1] == '\r'))
+            len--;
+        static char g4sys[2600];
+        if (len >= sizeof(g4sys)) len = sizeof(g4sys) - 1;
+        memcpy(g4sys, text, len);
+        g4sys[len] = 0;
+        ids[n++] = G4_TURN;
+        n = encode_into(ids, n, max, "system\n");
+        n = encode_into(ids, n, max - 8, g4sys);
+        ids[n++] = G4_TURN_END;
+        n = encode_into(ids, n, max, "\n");
+        return n;
+    }
     if (eng.llama) {   // Jarlic: Llama 3.x chat template
         ids[n++] = L3_BOS;
         ids[n++] = L3_HDR;
@@ -1030,12 +1053,23 @@ static void start_turn(const char* user_text) {
         if (cut_close) n = encode_into(ids, n, max, "\xE2\x80\xA6");
         if (eng.llama) {
             ids[n++] = L3_EOT;
+        } else if (eng.gemma4) {   // <turn|>\n before the next <|turn>user
+            ids[n++] = G4_TURN_END;
+            n = encode_into(ids, n, max, "\n");
         } else {
             ids[n++] = IM_END;
             n = encode_into(ids, n, max, "\n");
         }
     }
-    if (eng.llama) {   // Jarlic: Llama 3.x chat template
+    if (eng.gemma4) {   // Jarlic: Gemma 4 chat template (no thinking; the system turn, if any, came from system_ids)
+        ids[n++] = G4_TURN;
+        n = encode_into(ids, n, max, "user\n");
+        n = encode_into(ids, n, max - 8, user_text);
+        ids[n++] = G4_TURN_END;
+        n = encode_into(ids, n, max, "\n");
+        ids[n++] = G4_TURN;
+        n = encode_into(ids, n, max, "model\n");
+    } else if (eng.llama) {   // Jarlic: Llama 3.x chat template
         ids[n++] = L3_HDR;
         n = encode_into(ids, n, max, "user");
         ids[n++] = L3_HDR_END;
@@ -3147,7 +3181,9 @@ int main(void) {
     ui_llama = eng.llama;   // Jarlic: the loading screen's credits and brand
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
         "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)((eng.mem_size + eng.mem_msad) >> 20),
-        eng.tq ? "TurboQuant 4-bit" : eng.llama ? "fp16 k + v" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
+        eng.tq ? "TurboQuant 4-bit" : eng.gemma4 ? "fp16 (sliding rings + full)" : eng.llama ? "fp16 k + v"
+                                                                                           : "fp16 k + int8 v",
+        eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
 #ifdef GARLIC_27B
     say("27B mode: no voice; %s; MTP head %s; GPU memory free %u MiB",
         eng.whole && eng.blk2 ? "dictation on demand (it takes memory the model lends while the user dictates)"

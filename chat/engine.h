@@ -167,6 +167,19 @@ typedef struct {
     int llama;
     uint32_t rope_kind, rope_orig;
     float rope_factor, rope_lo, rope_hi;
+    // Jarlic: Gemma 4, model.idx "PMG4" (pc/convert_gemma4.py, docs/gemma4/NOTES.md): hybrid sliding / full attention
+    // with two head dims, q / k RMS norms with weight and v without, KV sharing (the consumers reuse the producers'
+    // caches), Per-Layer Embeddings, GeGLU, layer scalar, final logit softcap. e->head_dim is the larger (full)
+    // head dim; the sliding layers use g4_hd_s.
+    int gemma4;
+    uint32_t g4_hd_s, g4_hd_f, g4_window, g4_ple_dim, g4_n_shared, g4_prod_s, g4_prod_f;
+    uint64_t g4_slide_mask;   // bit i: layer i is sliding attention (bit i clear: full)
+    float g4_softcap, g4_embed_scale, g4_ple_scale, g4_theta_f, g4_theta_s, g4_proj_scale, g4_comb_scale;
+    uint32_t g4_rot_pairs;    // rotated pairs of the full layers' p-RoPE (64 of 256)
+    uint64_t g4_rope_s, g4_rope_f, g4_ple, g4_ple_idn, g4_ple_ctx;   // rope tables, per-layer inputs and their parts
+    float g4_lscale[64];      // layer_output_scale of each layer (f32 in the file, read by the CPU at start-up)
+    const GpuKernel *k_g4_erow, *k_g4_ple, *k_g4_gelu, *k_g4_scale, *k_g4_radd, *k_g4_soft;
+    const GpuKernel *k_g4f_qk, *k_g4f_part, *k_g4f_comb, *k_g4s_qkv, *k_g4s_part, *k_g4s_comb;
     uint32_t pf_rows;
     uint32_t n_kh, n_vh, dk, dv, rope_dim, im_start, im_end;
     uint64_t full_mask;     // bit i: layer i is full attention (64 bits: the 27B has 64 layers)
