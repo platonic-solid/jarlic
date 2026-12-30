@@ -203,3 +203,18 @@ prefill (mm_q4i_rows + gelu_mul_rows) would cut long prompts.
 
 Next after the tools re-check: batched prefill rows, multi-turn tool-response round trip with API, chat screen
 (system prompt read each new chat: no snapshots), optional state copies (20 rings + 4 full caches).
+
+## Batched prompt reading on the console (1b04a8c)
+
+Load: 4199 of 4654 MiB before dictation (was 4189: +10 MiB for the pf buffers), 4593 after Parakeet; mm_tune picked
+`r8` for every tuned shape (2048x2560, 2560x2048, 10240x2560, 2560x10240, 4096x2560, 2560x4096). The same answers
+as token by token (capital, the sky paragraph verbatim, the weather tool round trip):
+- 16-token prompt + 8 reply: 0.56 s total (prompt 0.43 s -> ~0.25 s);
+- 21-token prompt: prompt 0.30 s (was 0.56), reply 30.4 tok/s;
+- 141-token tool prompt: prompt **1.59 s (was 3.79 s)** — 2.4x;
+- **384-token prompt: 4.33 s = 89 tok/s** (token by token would be ~10.4 s) — now compute-bound (7.5 B params x 2
+  flops x 32 tokens = 478 GFLOP in ~0.33 s per batch = ~1.45 TFLOPS, ~79 % of the base PS4's 1.84 TFLOPS peak;
+  ceiling ~120 tok/s). Decode stays 30.4 tok/s (memory-bandwidth bound: 4.2 GB read a token).
+
+Note: `mm_tune` tunes q/o/gate/down only (the PLE projection 10752x2560 uses mm_q4i_rows r16; a few tens of ms on
+long prompts).

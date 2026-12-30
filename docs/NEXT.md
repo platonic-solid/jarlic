@@ -61,8 +61,11 @@ Build the C ones with `zig cc` (Linux) - see each file's header. `pc/export_kern
    **Ready to run on the console** (f2e8076): tokenizer (PTKG + Gemma mode, tests), `shaders/gemma4.cl` (27
    kernels), engine path `e->gemma4`/`gemma4_step`, chat + API templates incl. Gemma tool calls, `build_chat.py
    --gemma4` → "Jarlic Gemma test" (PSAI00013); staged on the console: `/data/pkg/Jarlic-Gemma-test.pkg`,
-   `/data/gemma-4-e4b-q4i.bin`. First run: install the pkg, launch; see `docs/gemma4/NOTES.md` (first-run list,
-   known gaps: no batched prefill, no state copies, no voice).
+   `/data/gemma-4-e4b-q4i.bin`. **On the console**: chat/API/streaming/tools verified (30.4 tok/s decode; "The
+   capital of France is **Paris**."; tool round trip). **Batched prompt reading done** (1b04a8c: ring WINDOW+64,
+   gemma4_prefill; 384-token prompt 4.33 s = 89 tok/s, near the PS4's compute ceiling; 141-token tool prompt
+   3.79 -> 1.59 s). Still open: no state copies (every request reads its whole prompt; no snap/pin), no voice, PLE
+   proj not in mm_tune, chat screen to be tried by the user.
 
    Earlier options, for reference:
    - Qwen3.5-9B (upstream, complete: 64K ctx via TurboQuant 4-bit cache, MTP speculative decode 41-49 tok/s, tools,
