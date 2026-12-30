@@ -50,10 +50,12 @@ follow-up, and the console's own chat screen.
 | Prompt reading in batches (`engine.c prefill` with `prefill.h`: `mm_q4i_rows`/`mm_q3i_rows`, `rmsnorm_rows`, `silu_mul_rows`; attention per token over the cache) | compiles and builds for the three cloves; **not yet timed on console** (`/data/garlic_pf.txt` = `0` turns batches off, token by token as before) |
 
 `perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`): #63.1 and
-#63.2 are in (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch), #62.2 (the SWAR
-kernels load the activations ahead: `s_load_dwordx16` into two 16-SGPR buffers; all but `swar_mv8_w4_r2_o5`, which
-spills at 5 waves a SIMD, and the attention q, k, v now run the load-ahead `w4_r2` as the issue measured), and
-#62.1 (the API writes the question's copy to its file once a run and keeps the tips in the work memory).
+#63.2 are in (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch) — on a base PS4 a
+442-token prompt reads in 4.73 s against 1.23's 5.38 s. #62.1 is in too (the API writes the question's copy to its
+file once a run and keeps the tips in the work memory). #62.2 (load the activations ahead with `s_load_dwordx16`)
+was built and measured on the console, then reverted: it made the 8-token `w8` kernels 30-50 % slower (e.g. q4s
+12416x4096 n=8: 0.843 ms against 0.579 ms; more registers, 4 -> 3 waves a SIMD, the volatile products) and the prompt
+read 4.82 s against 4.73 s.
 
 ## How the Llama path differs from Qwen3.5
 

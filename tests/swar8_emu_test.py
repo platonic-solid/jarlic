@@ -23,7 +23,6 @@ from gpu import CLANG  # noqa: E402
 
 # name, waves a workgroup, split-K parts, weight format (6: q4s, 8: q3s)
 KERNELS = [("swar_mv8_w8", 8, 1, 6), ("swar_mv8_w8_r4", 8, 1, 6), ("swar_mv8_w4_r2_o5", 4, 1, 6),
-           ("swar_mv8_w4_r2", 4, 1, 6),
            ("swar_mv8_w8_s2", 8, 2, 6), ("swar3_mv8_w8", 8, 1, 8), ("swar3_mv8_w4", 4, 1, 8),
            ("swar3_mv8_w4_r2", 4, 1, 8)]
 

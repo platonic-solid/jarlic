@@ -40,8 +40,7 @@ static const SwarBase swar_base[] = {
     {6, 4096, 4096, {1, 1, 4, 1}, 0},      // DeltaNet out, attention out: w8 w8 s4 w8; 8: w8
     {8, 24576, 4096, {1, 0, 0, 0}, 4},     // gate + up (q3s): w8 w4 w4 w4; 8: w4_r2
     {6, 4096, 12288, {1, 4, 4, 3}, 0},     // down: w8 s4 s4 s2; 8: w8
-    {6, 10240, 4096, {0, 3, 3, 0}, 4},     // attention q, k, v: w4 s2 s2 w4; 8: w4_r2 (load-ahead, issue #62.2;
-                                           //   the issue's 1.300 ms against w4_r2_o5's 1.565)
+    {6, 10240, 4096, {0, 3, 3, 0}, 2},     // attention q, k, v: w4 s2 s2 w4; 8: w4_r2_o5
     {6, 248192, 4096, {2, 0, 1, 0}, 255},  // lm_head: w16 w4 w8 w4; 8: none
     {6, 32768, 4096, {0, 1, 1, 0}, 255},   // the draft's rows of lm_head: w4 w8 w8 w4 (one token a product)
     {6, 4096, 8192, {1, 2, 1, 4}, 0},      // MTP head fc: w8 w16 w8 s4; 8: w8

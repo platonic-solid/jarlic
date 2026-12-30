@@ -84,8 +84,7 @@ static uint64_t W(Engine* e, uint32_t idx) { return e->t[idx].gpu; }
 enum { DOWN, GATEUP, DIN, TALL, OUT, NT };
 static Tensor T[NT];
 static Engine E;
-static const char* const NEW8[8] = {"swar_mv8_w8",  "swar_mv8_w8_r4", "swar_mv8_w8_s2", "swar_mv8_w4_r2_o5",
-                                    "swar_mv8_w4_r2",
+static const char* const NEW8[7] = {"swar_mv8_w8",  "swar_mv8_w8_r4", "swar_mv8_w8_s2", "swar_mv8_w4_r2_o5",
                                     "swar3_mv8_w8", "swar3_mv8_w4",   "swar3_mv8_w4_r2"};
 #define X8 0x100000000ull
 #define DX8 0x200000000ull
@@ -172,14 +171,14 @@ int main(int argc, char** argv) {
         fclose(f);
         printf("%s: %d kernels\n", argv[1], nhave);
     } else {
-        for (int i = 0; i < 8; i++) snprintf(have[nhave++], 32, "%s", NEW8[i]);
+        for (int i = 0; i < 7; i++) snprintf(have[nhave++], 32, "%s", NEW8[i]);
     }
     int nhave_all = nhave;
 
-    // the 8-token kernels: q4s w8 / w8_r4 / w4_r2_o5 / w4_r2 / w8_s2, q3s w8 / w4_r2 / w4, in their slots
-    CHECK(setup(1) == 8);
+    // the 8-token kernels: q4s w8 / w8_r4 / w4_r2_o5 / w8_s2, q3s w8 / w4_r2 / w4, in their slots
+    CHECK(setup(1) == 7);
     for (int v = 0; v < SWAR8_NV; v++) {
-        CHECK((E.k_swar8[v] != NULL) == (v != 5));   // (q4s: no w4, w4_r2 is the load-ahead one)
+        CHECK((E.k_swar8[v] != NULL) == (v < 4));
         CHECK((E.k_swar38[v] != NULL) == (v == 0 || v >= 4));
         char nm[32];
         snprintf(nm, sizeof(nm), "swar_mv8_%s", swar8_names[v]);
@@ -299,7 +298,7 @@ int main(int argc, char** argv) {
     // ---- the fixed table (swar_base), swar_base_mode and swar_pick ----
     nhave = nhave_all;   // (what kernels.bin has again)
     // every entry names variants that exist for its format and fit it: q3s has no w16 and no 8-token w8_r4,
-    // w4_r2_o5 or w8_s2; q4s has no 8-token w4; split-K only up to SWAR_SPLIT_ROWS (12416: engine.c); no shape twice
+    // w4_r2_o5 or w8_s2; split-K only up to SWAR_SPLIT_ROWS (12416: engine.c); no shape twice
     int nb = (int)(sizeof(swar_base) / sizeof(swar_base[0]));
     for (int i = 0; i < nb; i++) {
         const SwarBase* b = &swar_base[i];
@@ -308,7 +307,7 @@ int main(int argc, char** argv) {
             CHECK(b->v[n] < 5 && !(b->fmt == 8 && b->v[n] == 2));
             CHECK(swar_split[b->v[n]] == 1 || b->rows <= 12416);
         }
-        CHECK(b->v8 == 255 || (b->v8 < SWAR8_NV && (b->fmt == 6 ? b->v8 != 5 : b->v8 == 0 || b->v8 >= 4)));
+        CHECK(b->v8 == 255 || (b->v8 < SWAR8_NV && (b->fmt == 6 ? b->v8 < 4 : b->v8 == 0 || b->v8 >= 4)));
         CHECK(b->v8 == 255 || swar8_split[b->v8] == 1 || b->rows <= 12416);
         for (int j = 0; j < i; j++)
             CHECK(!(swar_base[j].fmt == b->fmt && swar_base[j].rows == b->rows && swar_base[j].cols == b->cols));
