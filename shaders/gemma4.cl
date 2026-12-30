@@ -25,8 +25,12 @@
 #define MAX_SEQ 8192       // the full-attention layers' cache (the PMG4 index's max_seq must match)
 #endif
 #ifndef WINDOW
-#define WINDOW 512         // the sliding layers' ring = their window (multiple of 64: a block never wraps)
+#define WINDOW 512         // the sliding layers' window (multiple of 64: a block never wraps)
 #endif
+// The sliding cache is a ring of WINDOW + 64 positions: batched prompt reads (up to 64 rows) write the whole batch's
+// K/V first, and a row at p still finds its window [p - WINDOW + 1, p] (positions p + 1 .. p + 63 only overwrite
+// slots of positions p - WINDOW - 63 .. p - WINDOW - 1, below the window). The engine allocates the same size.
+#define RING (WINDOW + 64)
 
 // ---- full attention: attn.h with head_dim 512 (p-RoPE: ROPE_DIM 512, the rope table has cos=1/sin=0 past the
 // rotated pairs) and v_norm -----------------------------------------------------------------------------------------
@@ -39,6 +43,8 @@
 #undef ROPE_DIM
 #undef ATTN_NAME
 #undef ATTN_V_NORM
+
+#include "prefill.h"   // the prompt in batches: mm_q4i_rows (rmsnorm_rows, silu_mul_rows)
 
 // ---- PLE -----------------------------------------------------------------------------------------------------------
 // out[0..cols) = dequantized row `tok` of a q4row matrix (cols/2 nibble bytes, then cols/32 fp16 scales), times
@@ -133,7 +139,7 @@ void g4s_qkv_rope(global float* qkv, global const float* q_norm, global const fl
     local float red[64];
     local float hv[G4S_HD];
     uint g = GID, j = LID;
-    uint lp = pos % WINDOW;
+    uint lp = pos % RING;
     if (g < n_heads + n_kv) {
         global float* h = qkv + g * G4S_HD;
         float x[G4S_EPT];
@@ -162,7 +168,7 @@ void g4s_qkv_rope(global float* qkv, global const float* q_norm, global const fl
             float c = rp[i % rh], s = rp[rh + i % rh];
             float y = i < rh ? x[m] * c - hv[i + rh] * s : x[m] * c + hv[i - rh] * s;
             if (g < n_heads) h[i] = y;
-            else kcache[((ulong)(g - n_heads) * G4S_HD + i) * WINDOW + lp] = (half_t)y;
+            else kcache[((ulong)(g - n_heads) * G4S_HD + i) * RING + lp] = (half_t)y;
         }
     } else if (g < n_heads + 2 * n_kv) {
         uint kv = g - n_heads - n_kv;
@@ -205,7 +211,7 @@ void g4s_attn_part(global const float* q, global const half_t* kcache, global co
     int valid = lane >= lmin && lane < cnt;
     uint nblocks = pos / G4S_BLOCK - fb + 1;
     int direct = nblocks <= 1;
-    uint lp0 = p0 % WINDOW;
+    uint lp0 = p0 % RING;
 
     for (uint i = t; i < G4S_GQ * G4S_HD; i += 256)
         qd[i / G4S_HD][i % G4S_HD] = i / G4S_HD < gq ? q[kv * gq * G4S_HD + i] * scale : 0.0f;
@@ -213,10 +219,10 @@ void g4s_attn_part(global const float* q, global const half_t* kcache, global co
 
     float a[G4S_GQ] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (valid) {
-        global const half_t* k = kcache + ((ulong)kv * G4S_HD + wv * G4S_DPW) * WINDOW + lp0 + lane;
+        global const half_t* k = kcache + ((ulong)kv * G4S_HD + wv * G4S_DPW) * RING + lp0 + lane;
 #pragma unroll
         for (uint i = 0; i < G4S_DPW; i++) {
-            float kf = (float)k[(ulong)i * WINDOW];
+            float kf = (float)k[(ulong)i * RING];
             for (uint h = 0; h < G4S_GQ; h++) a[h] += qd[h][wv * G4S_DPW + i] * kf;
         }
     }
@@ -289,4 +295,104 @@ void g4s_attn_combine(global const float* part, global float* out, uint n_heads,
         sum += wb * psum[b];
     }
     out[h * G4S_HD + t] = o / sum;
+}
+
+// ---- the prompt in batches (engine.c gemma4_prefill) -----------------------------------------------------------
+// Y[v][o] (+)= sum_c W[o][c] X[v][c] for v < n, W q4i: as prefill.h's mm_q4i_rows, but the output rows are ldy floats
+// apart (so q, k and v land in their slices of one q|k|v row [n][ldy]). X rows are cols floats apart.
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void g4_mm_rows(global const uint4v* restrict w, global const half_t* restrict sc, global const float* restrict X,
+                global float* restrict Y, uint cols, uint rows, uint n, uint ldy, uint accumulate) {
+    local float part[4][MM_ROWS][64];
+    uint l = LID & 63, nb = cols / 32, nch = (n + MM_ROWS - 1) / MM_ROWS;
+    uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);
+    uint tile = GID / nch, r0 = (GID % nch) * MM_ROWS;
+    uint nv = n - r0 < MM_ROWS ? n - r0 : MM_ROWS;
+    ulong tb = (ulong)tile * nb * 64;
+    global const uint4v* wp = w + tb + l;
+    global const half_t* sp = sc + tb + l;
+    global const float* x0 = X + (ulong)r0 * cols;
+    float acc[MM_ROWS];
+    for (uint v = 0; v < MM_ROWS; v++) acc[v] = 0.0f;
+    for (uint b = wv; b < nb; b += 4) {
+        uint4v q = wp[(ulong)b * 64];
+        float d = (float)sp[(ulong)b * 64], m8 = -8.0f * d;
+        uint ws[4] = {q.x, q.y, q.z, q.w};
+        float wf[32];
+        for (uint k = 0; k < 4; k++) {
+            uint lo = ws[k] & 0x0F0F0F0Fu, hi = (ws[k] >> 4) & 0x0F0F0F0Fu;
+            __asm__("" : "+v"(lo), "+v"(hi));
+            wf[4 * k] = (float)(lo & 0xFFu) * d + m8;
+            wf[4 * k + 1] = (float)((lo >> 8) & 0xFFu) * d + m8;
+            wf[4 * k + 2] = (float)((lo >> 16) & 0xFFu) * d + m8;
+            wf[4 * k + 3] = (float)(lo >> 24) * d + m8;
+            wf[16 + 4 * k] = (float)(hi & 0xFFu) * d + m8;
+            wf[16 + 4 * k + 1] = (float)((hi >> 8) & 0xFFu) * d + m8;
+            wf[16 + 4 * k + 2] = (float)((hi >> 16) & 0xFFu) * d + m8;
+            wf[16 + 4 * k + 3] = (float)(hi >> 24) * d + m8;
+        }
+#pragma unroll
+        for (uint v = 0; v < MM_ROWS; v++)
+            if (v < nv) {
+                global const float* xb = x0 + (ulong)v * cols + b * 32;
+                float s = 0.0f;
+                for (uint j = 0; j < 32; j++) s += wf[j] * xb[j];
+                acc[v] += s;
+            }
+    }
+    for (uint v = 0; v < MM_ROWS; v++) part[wv][v][l] = acc[v];
+    BARRIER();
+    for (uint v = wv; v < nv; v += 4) {
+        float r = part[0][v][l] + part[1][v][l] + part[2][v][l] + part[3][v][l];
+        global float* y = Y + (ulong)(r0 + v) * ldy + tile * 64 + l;
+        *y = accumulate ? *y + r : r;
+    }
+}
+
+// GeGLU over rows: h[v][j] = gelu_tanh(a[v][j]) * b[v][j], n a row, rows tokens
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void gelu_mul_rows(global const float* a, global const float* b, global float* h, uint n, uint rows) {
+    uint i = GID * 256 + LID;
+    if (i >= n * rows) return;
+    float x = a[i];
+    h[i] = 0.5f * x * (1.0f + g4_tanh(0.7978845608f * (x + 0.044715f * x * x * x))) * b[i];
+}
+
+// The PLE gate over rows: out[v][j] = gelu_tanh(a[v][j]) * ple[v * ldple + slice * dim + j] (dim <= n)
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void gelu_mul_slice_rows(global const float* a, global const float* ple, global float* out, uint rows, uint dim,
+                         uint slice, uint ldple) {
+    uint i = GID * 256 + LID;
+    if (i >= rows * dim) return;
+    uint v = i / dim, j = i - v * dim;
+    float x = a[i];
+    out[i] = 0.5f * x * (1.0f + g4_tanh(0.7978845608f * (x + 0.044715f * x * x * x))) *
+             ple[(ulong)v * ldple + (ulong)slice * dim + j];
+}
+
+// x += rmsnorm(y) * w for each row (one group of 256 threads a row)
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void rmsnorm_add_rows(global float* x, global const float* y, global const float* w, uint n, float eps) {
+    local float red[256];
+    x += (ulong)GID * n;
+    y += (ulong)GID * n;
+    float ss = 0.0f;
+    for (uint i = LID; i < n; i += 256) ss += y[i] * y[i];
+    float r = rsq(group_sum(red, ss) / (float)n + eps);
+    for (uint i = LID; i < n; i += 256) x[i] += y[i] * r * w[i];
+}
+
+// ple_combine over rows: group GID = v * slices + s (row v, layer s)
+kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void ple_combine_rows(global const float* ctx, global const float* idn, global const float* norm_w, global float* out,
+                      uint slices, uint dim, float eps, float ctx_scale, float comb_scale) {
+    local float red[256];
+    uint g = GID, s = g % slices, v = g / slices, j = LID;
+    ulong base = ((ulong)v * slices + s) * dim;
+    float c = j < dim ? ctx[base + j] * ctx_scale : 0.0f;
+    float sum = group_sum(red, c * c);
+    if (j < dim) {
+        float r = rsq(sum / (float)dim + eps);
+        out[base + j] = (c * r * norm_w[j] + idn[base + j]) * comb_scale;
+    }
 }

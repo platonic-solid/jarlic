@@ -178,8 +178,10 @@ typedef struct {
     uint32_t g4_rot_pairs;    // rotated pairs of the full layers' p-RoPE (64 of 256)
     uint64_t g4_rope_s, g4_rope_f, g4_ple, g4_ple_idn, g4_ple_ctx;   // rope tables, per-layer inputs and their parts
     float g4_lscale[64];      // layer_output_scale of each layer (f32 in the file, read by the CPU at start-up)
+    uint64_t g4_pf_qkv, g4_pf_y;   // batched prompt: q|k|v rows [pf_rows][(n_heads + 2 n_kv) * hd_f] and sublayer out
     const GpuKernel *k_g4_erow, *k_g4_ple, *k_g4_gelu, *k_g4_scale, *k_g4_radd, *k_g4_soft;
     const GpuKernel *k_g4f_qk, *k_g4f_part, *k_g4f_comb, *k_g4s_qkv, *k_g4s_part, *k_g4s_comb;
+    const GpuKernel *k_g4_mmr, *k_g4_gmulr, *k_g4_gslice, *k_g4_raddr, *k_g4_pler;   // batched prompt (prefill)
     uint32_t pf_rows;
     uint32_t n_kh, n_vh, dk, dv, rope_dim, im_start, im_end;
     uint64_t full_mask;     // bit i: layer i is full attention (64 bits: the 27B has 64 layers)

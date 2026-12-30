@@ -321,6 +321,23 @@ static int load_kernels(Engine* e, const char* dir) {
         e->k_g4s_qkv = kernel(e, "g4s_qkv_rope");
         e->k_g4s_part = kernel(e, "g4s_attn_part");
         e->k_g4s_comb = kernel(e, "g4s_attn_combine");
+        // the prompt in batches (prefill.h + the row kernels of gemma4.cl): optional, token by token without them
+        e->k_g4_mmr = kernel_opt(e, "g4_mm_rows");
+        e->k_g4_gmulr = kernel_opt(e, "gelu_mul_rows");
+        e->k_g4_gslice = kernel_opt(e, "gelu_mul_slice_rows");
+        e->k_g4_raddr = kernel_opt(e, "rmsnorm_add_rows");
+        e->k_g4_pler = kernel_opt(e, "ple_combine_rows");
+        e->k_mm4r = kernel_opt(e, "mm_q4i_rows");
+        e->k_rmsr = kernel_opt(e, "rmsnorm_rows");
+        e->pf = e->k_g4_mmr && e->k_g4_gmulr && e->k_g4_gslice && e->k_g4_raddr && e->k_g4_pler && e->k_mm4r &&
+                e->k_rmsr;
+        {
+            size_t fs;
+            char* sw = (char*)read_file("/data/garlic_pf.txt", &fs);
+            if (sw && fs && sw[0] == '0') e->pf = 0;
+            free(sw);
+        }
+        e->error[0] = 0;   // (kernel_opt on a missing kernel is not an error)
         return e->k_embed && e->k_bsum && e->k_mvi && e->k_mvi8 && e->k_copy && e->k_rmsnorm && e->k_add &&
                        e->k_sample && e->k_g4_erow && e->k_g4_ple && e->k_g4_gelu && e->k_g4_scale && e->k_g4_radd &&
                        e->k_g4_soft && e->k_g4f_qk && e->k_g4f_part && e->k_g4f_comb && e->k_g4s_qkv &&
@@ -465,7 +482,12 @@ static double rope_inv_freq(const Engine* e, uint32_t i) {
 
 // The four matrices of a layer the prompt's batches multiply (shaders/prefill.h): the qwen35 layer's (w_in | wqkv,
 // wo | wout, wgu, wdown) or Jarlic's llama layer's (wqkv, wo, wgu, wdown at b + 2 .. b + 5).
-static void pf_mats(const Engine* e, uint32_t b, int full, uint32_t m[4]) {
+static void pf_mats(const Engine* e, uint32_t b, int full, uint32_t m[4], uint32_t i) {
+    if (e->gemma4) {   // q, o, gate, down (the widest rows out and columns in; o moves with the KV-sharing consumer)
+        uint32_t mo = b + (i >= e->n_layers - e->g4_n_shared ? 8u : 11u);
+        m[0] = b + 6, m[1] = mo, m[2] = mo + 1, m[3] = mo + 3;
+        return;
+    }
     if (e->llama) {
         m[0] = b + 2, m[1] = b + 3, m[2] = b + 4, m[3] = b + 5;
         return;
@@ -699,7 +721,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
     } else if (e->gemma4) {
         // sliding layers: a ring of g4_window positions (k [n_kv][hd_s][window], v [window][n_kv][hd_s], as attn.h);
         // full layers: the whole context; the KV-sharing consumers have none (they read the producers' caches)
-        uint64_t ring = (uint64_t)e->g4_window * e->n_kv * e->g4_hd_s * 2;
+        uint64_t ring = (uint64_t)(e->g4_window + 64) * e->n_kv * e->g4_hd_s * 2;   // (RING in shaders/gemma4.cl)
         uint64_t fullb = (uint64_t)e->max_seq * e->n_kv * e->g4_hd_f * 2;
         for (uint32_t i = 0; i < e->n_layers; i++) {
             if (i >= e->n_layers - e->g4_n_shared) continue;
@@ -761,7 +783,8 @@ layout:;   // (again from here with 16K when 32K leaves too little)
     e->last = gpu_alloc(e, 256);
     e->history = gpu_alloc(e, 4096 * 4);
     if (e->gemma4) {   // the per-layer inputs of PLE: tokens' identities, the context projection, and both combined
-        uint64_t ple = (uint64_t)e->n_layers * e->g4_ple_dim * 4;
+        // (a row a prompt-batch token when the prompt is read in batches)
+        uint64_t ple = (uint64_t)(e->pf ? e->pf_rows : 1) * e->n_layers * e->g4_ple_dim * 4;
         e->g4_ple = gpu_alloc(e, ple);
         e->g4_ple_idn = gpu_alloc(e, ple);
         e->g4_ple_ctx = gpu_alloc(e, ple);
@@ -776,7 +799,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
     uint64_t pf_wa = 0, pf_wh = 0;
     for (uint32_t i = 0; e->pf && i < e->n_layers; i++) {
         uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1, m[4];
-        pf_mats(e, b, (int)full, m);
+        pf_mats(e, b, (int)full, m, i);
         for (int j = 0; j < 4; j++) {
             const Tensor* t = &e->t[m[j]];
             int sw = t->fmt == 6 || t->fmt == 8;
@@ -789,6 +812,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
             if ((j & 1) && t->cols > pf_wh) pf_wh = t->cols;    // o / out projection, down: columns in
         }
     }
+    if (e->gemma4 && e->pf && e->t[3].rows > pf_wa) pf_wa = e->t[3].rows;   // (the PLE projection: 10752 rows)
     pf_a_floats = (uint64_t)e->pf_rows * pf_wa, pf_h_floats = (uint64_t)e->pf_rows * pf_wh;
     if (e->pf) {
         e->pf_x = gpu_alloc(e, (uint64_t)e->pf_rows * e->hidden * 4);
@@ -796,6 +820,11 @@ layout:;   // (again from here with 16K when 32K leaves too little)
         e->pf_a = gpu_alloc(e, e->pf_rows * pf_wa * 4);
         e->pf_h = gpu_alloc(e, e->pf_rows * pf_wh * 4);
         if (!e->pf_h) e->pf = 0;
+    }
+    if (e->gemma4 && e->pf) {   // the rows' q|k|v (one row = (n_heads + 2 n_kv) * hd_f floats) and sublayer output
+        e->g4_pf_qkv = gpu_alloc(e, (uint64_t)e->pf_rows * (e->n_heads + 2 * e->n_kv) * e->g4_hd_f * 4);
+        e->g4_pf_y = gpu_alloc(e, (uint64_t)e->pf_rows * e->hidden * 4);
+        if (!e->g4_pf_qkv || !e->g4_pf_y) e->pf = 0;
     }
     if (e->t27) {   // the rotated input of the products: rows of the widest input; probe_check's answer
         uint32_t mc = 0, nr = e->pf ? e->pf_rows : 1, tl4 = 0;
@@ -1430,9 +1459,125 @@ static void mmr(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uin
 // dequantized from the table in GPU memory (the 4B: one embed dispatch per token, as step() does); with `sample`, the
 // token after the last one is drawn as in step().
 // Layers l0 .. l1 - 1 of a batch (all of them: 0, e->n_layers): the embedding with the first, the pick with the last.
+// Gemma 4's prompt in batches: n (<= e->pf_rows) tokens through layers l0..l1, the same operations as gemma4_step:
+// the rows' embeddings (an embed dispatch a token), PLE rows + ple_combine_rows; per layer rmsnorm_rows, q|k|v by
+// g4_mm_rows into one q|k|v row a token (stride qkv_ld floats), q/k/v norms + RoPE + cache per row, attention per
+// row over the caches (token r sees up to its own position), o by mm_q4i_rows, rmsnorm_add_rows, gate/up by
+// mm_q4i_rows, gelu_mul_rows, down, rmsnorm_add_rows; PLE gate (gelu_mul_slice_rows), proj, rmsnorm_add_rows,
+// layer scale. Sliding rings hold WINDOW + 64 positions, so writing the batch ahead never loses a row's window.
+static void g4_batched(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uint32_t ldy, uint32_t acc) {
+    const Tensor* t = &e->t[idx];
+    uint64_t w = W(e, idx);
+    dispatch(e, e->k_g4_mmr, args(e, "ppppuuuuu", w, w + t->scales, X, Y, t->cols, t->rows, n, ldy, acc),
+             t->rows / 64 * ((n + 15) / 16), 256);   // (MM_ROWS 16 in shaders/prefill.h)
+}
+
+static void gemma4_prefill(Engine* e, const uint32_t* tokens, uint32_t n, uint32_t pos0, int sample, float inv_temp,
+                           uint32_t seed, uint32_t l0, uint32_t l1) {
+    uint32_t H = e->hidden, L = e->n_layers, hds = e->g4_hd_s, hdf = e->g4_hd_f;
+    uint32_t dim = e->g4_ple_dim, ldim = L * dim;
+    uint32_t qkv_ld = (e->n_heads + 2 * e->n_kv) * hdf;
+    if (l0 == 0) {
+        uint64_t emb = W(e, 0);
+        for (uint32_t r = 0; r < n; r++) {
+            dispatch(e, e->k_embed, args(e, "pppupu", emb, emb + e->t[0].scales, e->last, tokens[r],
+                                         e->pf_x + (uint64_t)r * H * 4, H), 1, 256);
+            dispatch(e, e->k_g4_erow, args(e, "ppupuf", W(e, 2), e->last, tokens[r],
+                                           e->g4_ple_idn + (uint64_t)r * ldim * 4, ldim, (double)e->g4_ple_scale),
+                     1, 256);
+        }
+        dispatch(e, e->k_g4_scale, args(e, "pfu", e->pf_x, (double)e->g4_embed_scale, n * H), (n * H + 255) / 256,
+                 256);
+        mmr(e, 3, e->pf_x, e->g4_ple_ctx, n, 0);
+        dispatch(e, e->k_g4_pler, args(e, "ppppuufff", e->g4_ple_ctx, e->g4_ple_idn, W(e, 4), e->g4_ple, L, dim,
+                                       (double)e->eps, (double)e->g4_proj_scale, (double)e->g4_comb_scale), n * L, 256);
+    }
+    for (uint32_t i = l0; i < l1; i++) {
+        uint32_t b = e->layer_base[i];
+        int sliding = (int)(e->g4_slide_mask >> i & 1);
+        int consumer = i >= L - e->g4_n_shared;
+        uint32_t hd = sliding ? hds : hdf;
+        uint32_t mo = b + (consumer ? 8u : 11u), mgate = mo + 1, mup = mo + 2, mdown = mo + 3, ming = mo + 4,
+                 mpj = mo + 5;
+        uint64_t kc = e->kc[i], vc = e->vc[i];
+        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b), e->pf_xn, H, (double)e->eps), n, 256);
+        g4_batched(e, b + 6, e->pf_xn, e->g4_pf_qkv, n, qkv_ld, 0);
+        if (!consumer) {
+            g4_batched(e, b + 8, e->pf_xn, e->g4_pf_qkv + (uint64_t)e->n_heads * hd * 4, n, qkv_ld, 0);
+            g4_batched(e, b + 10, e->pf_xn, e->g4_pf_qkv + (uint64_t)(e->n_heads + e->n_kv) * hd * 4, n, qkv_ld, 0);
+        }
+        uint64_t rope = sliding ? e->g4_rope_s : e->g4_rope_f;
+        for (uint32_t r = 0; r < n; r++) {   // q/k/v norms + RoPE + cache: all rows first (the rings hold the batch)
+            uint64_t qkv = e->g4_pf_qkv + (uint64_t)r * qkv_ld * 4;
+            if (sliding)
+                dispatch(e, e->k_g4s_qkv, args(e, "ppppppuuuf", qkv, W(e, b + 7), consumer ? 0 : W(e, b + 9), rope, kc,
+                                               vc, pos0 + r, e->n_heads, consumer ? 0u : e->n_kv, (double)e->eps),
+                         e->n_heads + (consumer ? 0 : 2 * e->n_kv), 64);
+            else
+                dispatch(e, e->k_g4f_qk, args(e, "ppppppuuuf", qkv, W(e, b + 7), consumer ? 0 : W(e, b + 9), rope, kc,
+                                              vc, pos0 + r, e->n_heads, consumer ? 0u : e->n_kv, (double)e->eps),
+                         e->n_heads + (consumer ? 0 : 2 * e->n_kv), 64);
+        }
+        uint64_t kca = kc, vca = vc;
+        if (consumer) {
+            uint32_t prod = sliding ? e->g4_prod_s : e->g4_prod_f;
+            kca = e->kc[prod], vca = e->vc[prod];
+        }
+        for (uint32_t r = 0; r < n; r++) {   // attention of each row, up to its own position
+            uint64_t qkv = e->g4_pf_qkv + (uint64_t)r * qkv_ld * 4;
+            uint64_t out = e->pf_h + (uint64_t)r * e->n_heads * hd * 4;
+            uint32_t pos = pos0 + r;
+            if (sliding) {
+                uint32_t lo = pos >= e->g4_window - 1 ? pos - (e->g4_window - 1) : 0;
+                uint32_t blocks = pos / ATT_BLOCK - lo / ATT_BLOCK + 1;
+                dispatch(e, e->k_g4s_part, args(e, "pppppuuuf", qkv, kca, vca, e->attn_part, out, pos, e->n_heads,
+                                                e->n_kv, 1.0), blocks * e->n_kv, 256);
+                if (blocks > 1)
+                    dispatch(e, e->k_g4s_comb, args(e, "ppuu", e->attn_part, out, e->n_heads, blocks), e->n_heads, hds);
+            } else {
+                uint32_t blocks = (pos + ATT_BLOCK) / ATT_BLOCK;
+                dispatch(e, e->k_g4f_part, args(e, "pppppuuuf", qkv, kca, vca, e->attn_part, out, pos, e->n_heads,
+                                                e->n_kv, 1.0), blocks * e->n_kv, 256);
+                if (blocks > 1)
+                    dispatch(e, e->k_g4f_comb, args(e, "ppuu", e->attn_part, out, e->n_heads, blocks), e->n_heads, hdf);
+            }
+        }
+        mmr(e, mo, e->pf_h, e->g4_pf_y, n, 0);   // o: [n][n_heads * hd] -> [n][H]
+        dispatch(e, e->k_g4_raddr, args(e, "pppuf", e->pf_x, e->g4_pf_y, W(e, b + 1), H, (double)e->eps), n, 256);
+        dispatch(e, e->k_rmsr, args(e, "pppuf", e->pf_x, W(e, b + 2), e->pf_xn, H, (double)e->eps), n, 256);
+        mmr(e, mgate, e->pf_xn, e->pf_a, n, 0);   // gate: [n][inter] in pf_a, up: [n][inter] in pf_h
+        mmr(e, mup, e->pf_xn, e->pf_h, n, 0);
+        dispatch(e, e->k_g4_gmulr, args(e, "pppuu", e->pf_a, e->pf_h, e->pf_a, e->inter, n),
+                 (n * e->inter + 255) / 256, 256);
+        mmr(e, mdown, e->pf_a, e->g4_pf_y, n, 0);
+        dispatch(e, e->k_g4_raddr, args(e, "pppuf", e->pf_x, e->g4_pf_y, W(e, b + 3), H, (double)e->eps), n, 256);
+        mmr(e, ming, e->pf_x, e->pf_a, n, 0);   // PLE gate: [n][dim]
+        dispatch(e, e->k_g4_gslice, args(e, "pppuuuu", e->pf_a, e->g4_ple, e->pf_a, n, dim, i, ldim),
+                 (n * dim + 255) / 256, 256);
+        mmr(e, mpj, e->pf_a, e->g4_pf_y, n, 0);
+        dispatch(e, e->k_g4_raddr, args(e, "pppuf", e->pf_x, e->g4_pf_y, W(e, b + 4), H, (double)e->eps), n, 256);
+        dispatch(e, e->k_g4_scale, args(e, "pfu", e->pf_x, (double)e->g4_lscale[i], n * H), (n * H + 255) / 256, 256);
+    }
+    if (sample && l1 == L) {   // the last row's final norm, logits (tied head), softcap, sample
+        uint64_t xl = e->pf_x + (uint64_t)(n - 1) * H * 4;
+        dispatch(e, e->k_rmsnorm, args(e, "pppuf", xl, W(e, 1), e->xn, H, (double)e->eps), 1, 256);
+        matvec(e, 0, e->xn, e->logits);
+        dispatch(e, e->k_g4_soft, args(e, "puf", e->logits, e->vocab, (double)e->g4_softcap), (e->vocab + 255) / 256,
+                 256);
+        double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
+        dispatch(e, e->k_sample, args(e, "pufuppuf", e->logits, e->vocab, (double)inv_temp, seed, e->last, e->history,
+                                      0, min_gap), 1, 256);
+    }
+}
+
 static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t n, uint32_t pos0, int sample,
                     float inv_temp, uint32_t seed, uint32_t l0, uint32_t l1) {
     uint32_t H = e->hidden;
+    if (e->gemma4) {
+        (void)stage;
+        gemma4_prefill(e, tokens, n, pos0, sample, inv_temp, seed, l0, l1);
+        return;
+    }
     if (l0 == 0 && e->cpu_embed) {
         dispatch(e, e->k_copy, args(e, "ppu", stage, e->pf_x, n * H), n * H / 256, 256);
     } else if (l0 == 0) {
@@ -2196,7 +2341,7 @@ static void mm_tune(Engine* e) {
     if (!e->pf) return;
     for (uint32_t i = 0; i < e->n_layers && e->pf_nmm < 8; i++) {
         uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1, m[4];
-        pf_mats(e, b, (int)full, m);
+        pf_mats(e, b, (int)full, m, i);
         for (int j = 0; j < 4 && e->pf_nmm < 8; j++) {
             const Tensor* t = &e->t[m[j]];
             if (t->fmt == 6 || t->fmt == 8 || t->fmt == 9 || (t->fmt >= 16 && t->fmt <= 20)) continue;   // (none)
