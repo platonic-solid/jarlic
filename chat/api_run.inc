@@ -428,7 +428,56 @@ static void api_role(char* role) {
 // malformed, -3 if an assistant message's tool_calls are, or -2 if the messages do not fit API_IDS. The limit counts
 // tokens, not bytes: a long conversation may use the whole context. (Every token stands for one byte or more, so the
 // turn after the messages fits API_TAIL.)
+// ---- Jarlic: the Llama 3.x chat template -------------------------------------------------------------------------
+// <|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n{system}<|eot_id|>
+// <|start_header_id|>user<|end_header_id|>\n\n{text}<|eot_id|> ... then api_turn adds the assistant header.
+// Roles: system, assistant, user (a tool message goes as a user turn); no reasoning block (think_switch -1); tool
+// calls are not in Llama's <|python_tag|> format yet (they travel as the plain text the messages carry).
+#define L3_BOS 128000u      // <|begin_of_text|>
+#define L3_HDR 128006u      // <|start_header_id|>
+#define L3_HDR_END 128007u  // <|end_header_id|>
+#define L3_EOT 128009u      // <|eot_id|>
+
+static int api_l3_header(uint32_t* ids, int n, int cap, const char* role) {
+    if (n < cap) ids[n++] = L3_HDR;
+    n = encode_into(ids, n, cap, role);
+    if (n < cap) ids[n++] = L3_HDR_END;
+    return encode_into(ids, n, cap, "\n\n");
+}
+
+static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think_switch, int* tool_turn) {
+    const int cap = API_IDS - API_TAIL;
+    int n = 0;
+    *think_switch = -1;
+    *tool_turn = 0;
+    api_sys_end = 0;
+    api_ids[n++] = L3_BOS;
+    for (int m = pool[cr->messages].first; m >= 0; m = pool[m].next) {
+        Sb content;
+        sb_init(&content);
+        char role[16] = "user";
+        int ok = api_message(pool, m, role, sizeof(role), &content) == 0;
+        api_role(role);
+        if (!ok || content.oom) {
+            int r = content.oom ? -4 : -1;
+            sb_free(&content);
+            return r;
+        }
+        api_trim(&content);
+        const char* r = api_role_is(role, "assistant") ? "assistant"
+                        : api_role_is(role, "system") ? "system" : "user";
+        n = api_l3_header(api_ids, n, cap, r);
+        if (content.p) n = encode_into(api_ids, n, cap, content.p);
+        if (n < cap) api_ids[n++] = L3_EOT;
+        if (!api_sys_end && api_role_is(role, "system")) api_sys_end = n;
+        sb_free(&content);
+        if (n + 2 > cap) return -2;
+    }
+    return n;
+}
+
 static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switch, int* tool_turn) {
+    if (eng.llama) return api_prompt_llama(pool, cr, think_switch, tool_turn);   // (Jarlic)
     const int cap = API_IDS - API_TAIL;   // where the messages must end
     int has_tools = cr->n_tools > 0 && cr->tool_choice != TOOL_NONE;
     int n = 0, i = 0, query = -1;
@@ -569,6 +618,14 @@ static int api_prompt(const JNode* pool, const ChatRequest* cr, int* think_switc
 // does, enable_thinking=false), then the start of the call that tool_choice asks for (also in *forced). *head is
 // where the turn's "assistant\n" ends (the state worth keeping, see the top of this file). Returns the number of ids.
 static int api_turn(int n, int think, const ChatRequest* cr, Sb* forced, int* head) {
+    if (eng.llama) {   // Jarlic: <|start_header_id|>assistant<|end_header_id|>\n\n (no thought block)
+        api_ids[n++] = L3_HDR;
+        n = encode_into(api_ids, n, API_IDS, "assistant");
+        api_ids[n++] = L3_HDR_END;
+        n = encode_into(api_ids, n, API_IDS, "\n\n");
+        *head = n;
+        return n;
+    }
     api_ids[n++] = IM_START;
     n = encode_into(api_ids, n, API_IDS, "assistant\n");
     *head = n;

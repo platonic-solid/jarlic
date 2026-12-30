@@ -45,8 +45,8 @@
 #define IM_END eng.im_end
 #define THINK 248068u           // Qwen3.5 <think> and </think>: an empty block = answer without thinking
 #define THINK_END 248069u
-#define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" : eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") \
-                                                    : "Qwen3-4B")
+#define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" : eng.llama ? "Llama-3.2-3B" \
+                    : eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") : "Qwen3-4B")
 // The model in use: the built-in one, or a folder of the models folder (model_choose), whose name is then the model's
 // name on the screen and in the API
 static char model_folder[MODEL_NAME_MAX];
@@ -3103,7 +3103,7 @@ int main(void) {
     if (engine_init(&eng, eng_assets, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
         "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)((eng.mem_size + eng.mem_msad) >> 20),
-        eng.tq ? "TurboQuant 4-bit" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
+        eng.tq ? "TurboQuant 4-bit" : eng.llama ? "fp16 k + v" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
 #ifdef GARLIC_27B
     say("27B mode: no voice; %s; MTP head %s; GPU memory free %u MiB",
         eng.whole && eng.blk2 ? "dictation on demand (it takes memory the model lends while the user dictates)"
