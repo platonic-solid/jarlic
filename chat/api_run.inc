@@ -34,10 +34,11 @@
 // (api_tip_n), kept at every turn of a run of tool calls that went on from a copy. The tip's ids begin with the
 // question's (api_snap_ids holds both). The run's next request reads only its last call and results, from the tip; a
 // new question (the template drops the run's reasoning, so its prompt leaves the run at the question's turn), or a
-// step the client changed, reads from the question's copy. The 9B keeps the question's copy in the dictation's work
-// memory, as before 1.23, and the tip's there too when both fit (they do not on the console: one copy takes 50 of its
-// 55 MiB); else the tip's goes to a file, as the 27B's past the park's floor (below), so that the question's copy never
-// leaves memory.
+// step the client changed, reads from the question's copy. The 9B keeps the question's copy at the start of the
+// dictation's work memory, and the tip's after it when both fit (they do not on the console: one copy takes 50 of its
+// 55 MiB); else a run's first tip writes the question's copy to its file once (issue #62.1), and the tips take the
+// start of the work memory; a tip that has no place there (the write failed or was not worth it) goes to a file, as
+// the 27B's past the park's floor (below).
 //
 // The 27B has no dictation memory: a copy is the engine's parked state (engine_park_save), at the top of the context
 // cache, with the windowed layers' rings too (the reply after the copy's place overwrites them). It lasts while
@@ -882,12 +883,16 @@ static int api_park_in(int slot, int n) {
 }
 
 #ifndef GARLIC_27B
-// The tip's copy: after the question's in the dictation's work memory, when both fit
-static uint64_t api_tip_buf(void) { return eng.asr.ws_begin + ((engine_state_size(&eng) + 255) & ~255ull); }
-static int api_can_tip(void) {
-    return api_can_snap(0) && eng.asr.ws_end - eng.asr.ws_begin >= api_tip_buf() - eng.asr.ws_begin +
+// The two copies in the dictation's work memory: the question's at its start, the tip's after it, when both fit
+static uint64_t api_tip_after(void) { return eng.asr.ws_begin + ((engine_state_size(&eng) + 255) & ~255ull); }
+static int api_can_both(void) {
+    return api_can_snap(0) && eng.asr.ws_end - eng.asr.ws_begin >= api_tip_after() - eng.asr.ws_begin +
                                                                        engine_state_size(&eng);
 }
+// The tip's copy: at the start of the work memory once the question's copy is in its file (issue #62.1: a run's first
+// tip writes it there, once), else after it when both fit
+static uint64_t api_tip_buf(void) { return api_q_where == API_IN_FILE ? eng.asr.ws_begin : api_tip_after(); }
+static int api_can_tip(void) { return api_q_where == API_IN_FILE ? api_can_snap(0) : api_can_both(); }
 #endif
 
 // A copy put back into the engine (tip 1: the tip's, 0: the question's), if it still stands where it is: 0, or -1
@@ -897,8 +902,11 @@ static int api_copy_load(int tip) {
     if ((tip ? api_t_where : api_q_where) == API_IN_FILE) return api_park_in(tip, n);
     return eng.park_n == n ? engine_park_load(&eng) : -1;   // (anything that wrote before it, or past the floor)
 #else
-    if (tip && api_t_where == API_IN_FILE) return api_park_in(1, api_tip_n);
-    if (tip) return api_can_tip() ? engine_state_copy(&eng, api_tip_buf(), 0) : -1;
+    if (tip) {
+        if (api_t_where == API_IN_FILE) return api_park_in(1, api_tip_n);
+        return api_can_tip() ? engine_state_copy(&eng, api_tip_buf(), 0) : -1;
+    }
+    if (api_q_where == API_IN_FILE) return api_park_in(0, api_snap_n);
     return api_can_snap(0) ? engine_state_copy(&eng, eng.asr.ws_begin, 0) : -1;
 #endif
 }
@@ -911,7 +919,8 @@ static int api_copy_place(int tip, int head, int tokens) {
     if (api_can_snap(head) && !(tip && api_q_where == API_IN_PARK)) return API_IN_PARK;
     return api_park_worth(tokens, tip ? API_PARK_STEP : API_PARK_ALONE) ? API_IN_FILE : -1;
 #else
-    // (the question's copy in the work memory only; the tip's there too when both fit, else in a file when worth it)
+    // (the question's copy in the work memory only; the tip's there too when both fit, or at its start once the
+    // question's copy is in its file, else in a file when worth it)
     if (!tip) return api_can_snap(head) ? API_IN_PARK : -1;
     if (api_can_tip()) return API_IN_PARK;
     return api_park_worth(tokens, API_PARK_STEP) ? API_IN_FILE : -1;
@@ -940,9 +949,8 @@ static void api_copy_save(int tip, int head, int where) {
     }
     memcpy(api_snap_ids, api_ids, (size_t)head * sizeof(uint32_t));
     api_snap_n = head;
-#ifdef GARLIC_27B
     api_q_where = where;
-#else
+#ifndef GARLIC_27B
     api_conv_n = 0;   // (a new copy: not on the disk yet)
 #endif
 }
@@ -1030,6 +1038,7 @@ static int api_conv_use(int n, int head, int beyond) {
     memcpy(api_snap_ids, api_ids, (size_t)at * sizeof(uint32_t));
     api_snap_n = api_conv_n = (int)at;
     api_tip_n = 0;
+    api_q_where = API_IN_PARK;   // (the question's copy is the work memory's start again)
     say("api: a conversation kept on the disk put back (%u tokens): %.1f MiB in %.0f ms", at,
         ((double)at * api_conv.sig.per_pos + api_conv.sig.state_bytes) / 1048576.0, (now() - t0) * 1000);
     return (int)at;
@@ -1037,8 +1046,10 @@ static int api_conv_use(int n, int head, int beyond) {
 
 // After a request is answered (main.c): the question's copy, when it is a new one and long enough, goes to the disk
 // with the cache of its positions. Nothing has run the model since the reply, so both are still the request's. (A
-// tip's copy stays in memory only: the run's next request uses it there.)
+// tip's copy stays in memory only: the run's next request uses it there. A tip at the work memory's start, where the
+// question's copy was, leaves nothing of the question's copy there to keep: issue #62.1.)
 static void api_conv_keep(void) {
+    if (api_tip_n > 0 && api_t_where == API_IN_PARK) return;
     if (api_snap_n < api_conv_min || api_snap_n == api_conv_n || !api_conv_open() || !api_conv_fits())
         return;
     double t0 = now();
@@ -1096,13 +1107,16 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
     // and the results after it, while a new question, or a step the client changed, still reads from the question's.
     int tip = tool_turn && hit, where = -1;
     if (head > from && head < n) {
+        // (a run's first tip takes the copy's place: the question's copy, there now and just put back, goes to a file
+        // first, once a run -- the 27B's park, or the work memory's start for the 9B, issue #62.1)
 #ifdef GARLIC_27B
-        // (a run's first tip takes the park: the question's copy, there now and just put back, goes to a file first)
         if (tip && from_q && api_q_where == API_IN_PARK && api_can_snap(head) &&
             api_park_worth(api_snap_n, API_PARK_STEP) && api_park_out(0, api_snap_n) == 0)
             api_q_where = API_IN_FILE;
 #else
-        (void)from_q;
+        if (tip && from_q && api_q_where == API_IN_PARK && !api_can_both() && api_can_snap(0) &&
+            api_park_worth(api_snap_n, API_PARK_STEP) && api_park_out(0, api_snap_n) == 0)
+            api_q_where = API_IN_FILE;
 #endif
         where = api_copy_place(tip, head, tip ? head - api_snap_n : head);
     }

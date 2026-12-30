@@ -11,9 +11,10 @@
 // The 9B's conversation on the disk (chat/conv_disk.c, included here with its real files, in the folder given as the
 // first argument, or build): test_conv. The copies in files (the same file code, files in that folder): the 27B's
 // question's copy while a run's tip has the park (test27_tools), copies past the park's floor or with no park
-// (test27_disk, and the tool-call run crossing the floor: test_tool_chain 5 and 6); the 9B's tips, as its dictation
-// memory has room for one copy only, as on the console (test_tool_chain; 5: room for two). Both: what a file costs
-// (test_cost_spike), the files removed at the start (test_park_clean).
+// (test27_disk, and the tool-call run crossing the floor: test_tool_chain 5 and 6); the 9B's question's copy, written
+// to its file at a run's first tip (its tips stay in the work memory; issue #62.1), its dictation memory having room
+// for one copy only as on the console (test_tool_chain; 5: room for two). Both: what a file costs (test_cost_spike),
+// the files removed at the start (test_park_clean).
 // An agent's run of 15 tool calls, in both builds (test_tool_chain): every step read from the kept state and whole,
 // the same answers, and the tokens each step reads printed ("tool chain of 15 steps ..."). Where one copy is all that
 // is kept, every request reads no more than one copy kept as in 1.22 would (oracle_step), and a short run after long
@@ -2276,6 +2277,9 @@ static void test_tool_chain(int how) {
 #endif
     park_files(1);
     int loads_past = 0, ds = disk_saves_all(), dl0 = disk_loads_all(), ts = tip_saves_all();
+#ifndef GARLIC_27B
+    int ds0 = disk_saves[0], ds1 = disk_saves[1];
+#endif
     (void)ts;
     oracle_over = 0;
     oracle_forget();
@@ -2294,6 +2298,9 @@ static void test_tool_chain(int how) {
     head_prev = head_q;
     for (int s = 1; s <= CHAIN_STEPS; s++) {
         int dl = disk_loads_all();
+#ifndef GARLIC_27B
+        int dl1 = disk_loads[1];
+#endif
         int fine = kept_vs_whole(chain_body(s, NULL, extra), &at);
         chain_prompt[s] = whole_len, chain_steps_read[s] = kept_read;
         // each step goes on from the one before, reads that step and the next turn's opening, and keeps its own turn
@@ -2312,8 +2319,13 @@ static void test_tool_chain(int how) {
             loads_past++;
         }
 #else
-        ok &= saves == 1;
-        if (from > api_snap_n && how != 5) ok &= disk_loads[1] == dl + 1, loads_past++;   // (a tip's copy: a file's)
+        // (issue #62.1: with room for one, a run's first tip from the question's copy writes that copy to its file,
+        // once a run, and the tips stay in the work memory; how 2: at step 8's other use the question came back from
+        // the conversation on disk, and from step 9 on the tips go to their file as before; how 5: room for two
+        // copies, none of the files)
+        int q_file = how != 5 && (s == 1 || (s == 9 && how != 0 && how != 2));
+        ok &= saves == (q_file ? 2 : 1);
+        if (how == 2 && s > 8) ok &= disk_loads[1] == dl1 + 1, loads_past++;   // (a tip's copy: a file's)
         else ok &= disk_loads_all() == dl;
 #endif
 #ifndef GARLIC_27B
@@ -2351,10 +2363,11 @@ static void test_tool_chain(int how) {
     // at the first step), none read
     if (how == 0) CHECK(disk_saves_all() == ds + 1 && disk_loads_all() == dl0);
 #else
-    // with room for one, every tip's copy in a file: written at each step, read at each but the first (from the
-    // question's copy in memory); with room for two, none
-    if (how == 0) CHECK(disk_saves[1] == ds + CHAIN_STEPS && disk_loads[1] == dl0 + CHAIN_STEPS - 1);
-    if (how == 0) CHECK(loads_past == CHAIN_STEPS - 1 && tip_saves_all() == ts);
+    // with room for one, the run writes the question's copy to its file once (the first tip) and the tips stay in the
+    // work memory, no file written or read again; with room for two, none of the files
+    if (how == 0) CHECK(disk_saves_all() == ds + 1 && disk_saves[0] == ds0 + 1 && disk_saves[1] == ds1);
+    if (how == 0) CHECK(disk_loads_all() == dl0);
+    if (how == 0) CHECK(loads_past == 0 && tip_saves_all() == ts);
     if (how == 5) CHECK(disk_saves_all() == ds && disk_loads_all() == dl0 && tip_saves_all() == ts + CHAIN_STEPS);
     CHECK(ws_outside == 0);
 #endif
@@ -2363,21 +2376,20 @@ static void test_tool_chain(int how) {
     // the question's copy on the disk, the instructions' state, or the start)
 #ifndef GARLIC_27B
     conv_loads = 0;
-#else
-    int ql = disk_loads[0];
 #endif
+    int ql = disk_loads[0];
     CHECK(kept_vs_whole(chain_body(CHAIN_STEPS,
                                    ",{\"role\":\"assistant\",\"content\":\"All found.\"},"
                                    "{\"role\":\"user\",\"content\":\"And the coldest one?\"}", extra), &at));
     CHECK(saves == 1 && api_snap_n > head_q && api_tip_n == 0);
-    if (how == 0) CHECK(at == head_q && kept_read == whole_len - head_q);
+    // (how 0: the question's copy from its file, which the run's first tip wrote, once)
+    if (how == 0) CHECK(at == head_q && kept_read == whole_len - head_q && disk_loads[0] == ql + 1);
 #ifdef GARLIC_27B
-    if (how == 0) CHECK(disk_loads[0] == ql + 1);
     else CHECK(at == -1 && kept_read == whole_len);
     if (how == 5) CHECK(loads_past >= 8 && loads_past <= CHAIN_STEPS - 2);
     if (how == 6) CHECK(loads_past == CHAIN_STEPS);
 #else
-    if (how == 2) CHECK(conv_loads == 0 && at == head_q && kept_read == whole_len - head_q);   // (still in memory)
+    else if (how == 2) CHECK(conv_loads == 0 && at == head_q && kept_read == whole_len - head_q);   // (still in memory)
     else if (how == 1) CHECK(pin_loads == 1 && at > 0 && at < head_q);
     else if (how) CHECK(at == -1 && kept_read == whole_len);
     if (how == 2) conv_wipe();
@@ -2520,7 +2532,14 @@ static void test_cost_spike(void) {
     CHECK(kept_vs_whole(chain_body(0, NULL, NULL), &at) && at == -1 && saves == 1);
     int hq = api_snap_n, h;
     park_out_slow = 40;   // (this write takes 40.5 s)
+#ifdef GARLIC_27B
     CHECK(kept_vs_whole(chain_body(1, NULL, NULL), &at) && at == hq && saves == 1 && api_tip_n > hq);
+#else
+    // (issue #62.1: the run's first tip writes the question's copy to its file -- a second save -- and keeps the
+    // tip in the work memory)
+    CHECK(kept_vs_whole(chain_body(1, NULL, NULL), &at) && at == hq && saves == 2 && api_tip_n > hq);
+    CHECK(api_q_where == API_IN_FILE && eng.park_out_n[0] == hq && api_t_where == API_IN_PARK);
+#endif
     CHECK(near(api_cost(&api_park_save), 0.5));
     park_out_slow = 0;
     h = api_tip_n;   // (1 step: 8.7 s spared, against 0.5 + 0.5 s)
@@ -2535,16 +2554,19 @@ static void test_cost_spike(void) {
     CHECK(api_q_where == API_IN_FILE && eng.park_out_n[0] == api_snap_n);
 #endif
     // slow at every write: once API_COST_N writes in a row were slow, the slow figure counts, and a copy that spares
-    // less reading than it (the 9B: the tip of 3 steps, 26.1 s; the 27B: the run's step 3 read whole as the question
-    // changed, 38 s) is not written
+    // less reading than it (the 27B: the run's step 3 read whole as the question changed, 38 s) is not written
     park_out_slow = 40;
     for (int i = 0; i < API_COST_N; i++) api_cost_add(&api_park_save, park_secs + park_out_slow);
     CHECK(near(api_cost(&api_park_save), 40.5));
-    CHECK(kept_vs_whole(chain_body(3, NULL, NULL), &at) && saves == 0);
 #ifdef GARLIC_27B
+    CHECK(kept_vs_whole(chain_body(3, NULL, NULL), &at) && saves == 0);
     CHECK(at == -1 && api_snap_n == 0);
 #else
-    CHECK(at == h && api_snap_n == hq && api_tip_n == h);
+    // (the 9B with room for one: the tips are the work memory's, no file is written for them whatever the disk
+    // costs; the question's copy stays in its file, from the run's first tip)
+    int dsv = disk_saves_all();
+    CHECK(kept_vs_whole(chain_body(3, NULL, NULL), &at) && saves == 1);
+    CHECK(at == h && api_snap_n == hq && api_tip_n > h && disk_saves_all() == dsv);
 #endif
     park_files(0);
     model_on = 0;
@@ -2585,9 +2607,10 @@ static void test_same_instructions(void) {
 }
 
 // The console's disk does not say how much room it has (the app may not ask it): the copies' files are written all the
-// same, and read back -- the run's steps go on from the tip's file (the 27B with no park: the question's copy in a
-// file too). A file whose last write the disk refuses (seen at the close) keeps nothing: the next step reads from the
-// question's copy.
+// same, and read back -- the 27B with no park: the question's copy in a file too, the run's steps go on from the tip's
+// file; the 9B (issue #62.1): the question's copy in its file, written at the run's first tip, the tips in the work
+// memory. A file whose last write the disk refuses (seen at the close) keeps nothing: the 27B's next step reads from
+// the question's copy; the 9B's first tip keeps to 1.23's (the tip goes to its file), and the next step reads it.
 static void test_room_unknown(void) {
     int at;
     eng.ctx_limit = 32768;
@@ -2604,7 +2627,6 @@ static void test_room_unknown(void) {
     int hq = api_snap_n;
 #ifdef GARLIC_27B
     CHECK(api_q_where == API_IN_FILE && eng.park_out_n[0] == hq);
-#endif
     CHECK(kept_vs_whole(chain_body(1, NULL, NULL), &at) && at == hq && saves == 1);
     CHECK(api_tip_n > hq && api_t_where == API_IN_FILE && eng.park_out_n[1] == api_tip_n);
     int h = api_tip_n, dl = disk_loads[1];
@@ -2619,6 +2641,42 @@ static void test_room_unknown(void) {
     CHECK(f == NULL);
     if (f) fclose(f);
     CHECK(kept_vs_whole(chain_body(4, NULL, NULL), &at) && at == hq && kept_read == whole_len - hq);
+#else
+    char path[512];
+    FILE* f;
+    // (step 1: the run's first tip writes the question's copy to its file, the disk saying nothing of its room, and
+    // keeps the tip in the work memory)
+    CHECK(kept_vs_whole(chain_body(1, NULL, NULL), &at) && at == hq && saves == 2);
+    CHECK(api_q_where == API_IN_FILE && eng.park_out_n[0] == hq && api_tip_n > hq && api_t_where == API_IN_PARK);
+    api_park_path(0, path, sizeof(path));
+    f = fopen(path, "rb");
+    CHECK(f != NULL);
+    if (f) fclose(f);
+    int h = api_tip_n, dl = disk_loads_all(), dsv = disk_saves_all();
+    CHECK(kept_vs_whole(chain_body(2, NULL, NULL), &at) && at == h && kept_read == whole_len - h && saves == 1);
+    CHECK(disk_loads_all() == dl && disk_saves_all() == dsv && api_tip_n > h && api_t_where == API_IN_PARK);
+    // a new question: read from the question's copy, put back from its file
+    int dl0 = disk_loads[0];
+    CHECK(kept_vs_whole(chain_body(2, ",{\"role\":\"assistant\",\"content\":\"All found.\"},"
+                                      "{\"role\":\"user\",\"content\":\"And the coldest one?\"}", NULL), &at));
+    CHECK(at == hq && kept_read == whole_len - hq && disk_loads[0] == dl0 + 1 && saves == 1);
+    CHECK(api_q_where == API_IN_PARK && api_tip_n == 0 && api_snap_n > hq);
+    // another question, then a run whose first tip cannot write the question's copy (the disk refuses the close of
+    // its file, or it is not worth writing): the 1.23 behaviour is kept, the tip goes to its file
+    CHECK(kept_vs_whole(chain_body(0, NULL, NULL), &at) && at == -1 && saves == 1 && api_q_where == API_IN_PARK);
+    hq = api_snap_n;
+    close_fail = 1;
+    CHECK(kept_vs_whole(chain_body(1, NULL, NULL), &at) && at == hq && api_q_where == API_IN_PARK);
+    CHECK(api_park_key[0] == 0 && api_tip_n > hq && api_t_where == API_IN_FILE && eng.park_out_n[1] == api_tip_n);
+    api_park_path(0, path, sizeof(path));
+    f = fopen(path, "rb");
+    CHECK(f == NULL);
+    if (f) fclose(f);
+    h = api_tip_n;
+    dl = disk_loads[1];
+    CHECK(kept_vs_whole(chain_body(2, NULL, NULL), &at) && at == h && kept_read == whole_len - h);
+    CHECK(disk_loads[1] == dl + 1 && api_tip_n > h && api_t_where == API_IN_FILE);
+#endif
     park_files(0);
     model_on = 0;
     snap_room(0);
