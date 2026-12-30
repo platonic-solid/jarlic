@@ -1,0 +1,75 @@
+# Jarlic — working notes / next steps (2026-12-30)
+
+A fresh session's reading list. Branches: `perf-9b` = `llama-port` (both at the tip), `main` = upstream 1.23.
+All tests and numbers below are from a base PS4 (fw 13.02) unless said otherwise.
+
+## What Jarlic is
+
+A GPLv3 fork of Garlic LLM (Leonardo Alegría) 1.23 that adds a **Llama-family path** (`PML1` index, `shaders/llama.cl`)
+next to upstream's Qwen3.5-9B and Ternary Bonsai 27B, plus a few 9B speed-ups from upstream issues #62/#63.
+
+Vocabulary: a **clove** = one model's asset folder (`kernels.bin` + `model.idx` + `tokenizer.bin`); a **bulb** = a
+package/app carrying several cloves with a picker (not built yet).
+
+## State (all in the tree, pushed)
+
+- **Llama family** (PML1, q4i/q3i, fp16 KV): Llama 3.2 3B (`--llama`, PSAI00010), 3.2 1B (`--llama=1b`, PSAI00011),
+  3.1 8B (`--llama=8b`, PSAI00012; q3i gate/up, untied head). Converter `pc/convert_llama.py`, kernels
+  `pc/export_kernels_llama.py` (`shaders/llama.cl`: common.h + attn.h + prefill.h), reference `pc/llama_ref.py`.
+  - **Batched prompt reading** (`engine.c prefill()`/`pf_mats()`, kernels from `prefill.h`): 3B 451 tokens in
+    3.30 s vs 7.25 s token-by-token (2.2x), same replies; 8B 7.12 s (q3i gate/up -> `mm_q3i_r8`); 1B 1.23 s (366 tok/s).
+    `mm_tune` picks per-shape kernels at start-up (`mm tune ...` log lines). `/data/garlic_pf.txt` = `0` turns it off.
+  - **Context**: 3B 16384, 1B 32768, 8B 4096 (fp16 KV = 2*n_kv*head_dim*2*layers bytes/token: 112 KB 3B, 128 KB 8B;
+    the 8B uses 4446 of 4654 MiB, so its window is memory-bound until the KV cache is quantized (int8 V or TQ)).
+    How: `export_kernels_llama.py --max-seq=N` + `max_seq` field (offset 32) in `model.idx` must match.
+    On console: 3B `context_length` 16384, a 6337-token needle prompt answered correctly.
+  - **API** (Llama): Llama 3.x template (`api_prompt_llama`, `api_l3_*`), `Today Date` from the clock
+    (`api_today_date`), Llama tool calls are JSON (`api_parse_tool_calls_llama`): a reply is a call only when it is
+    nothing but JSON objects naming tools the request offered (several objects or an array; `<|python_tag|>` allowed);
+    `tool_choice` required/named forces the call's opening; streamed text with tools goes out as it comes unless it
+    could be a call. `test_llama_calls` in `tests/api_run_test.c`.
+  - No TTS kernels in the Llama kernel set (`t3_sample` missing) - voice mode not available for Llama cloves;
+    Parakeet dictation is (same `assets` as the 9B, loaded from `/data/parakeet-v3-q4i.bin`).
+- **9B perf (upstream issues #62/#63)** on the 9B test app (PSAI00009, `build_chat.py --test`):
+  - #63.1 + #63.2 (8-token SWAR sets start together; up to 4 sets a dispatch): prompt 444 tokens cold, temp 0:
+    4.91 s vs 1.23's 4.99 s (~2 %).
+  - #62.1 (API writes the question's copy to its file once at a run's first tip; tips stay at the start of the
+    work memory): 5-step tool chain 12.4 s vs 1.23's 17.9 s (-31 %); question's copy written once (1.4 s), steps
+    then ~1.05 s from the tip in memory.
+  - #62.2 (load-ahead SWAR kernels) built and reverted: slower on console (8-token q4s `w8` 0.843 vs 0.579 ms).
+  - 9B kernels need **Zig 0.13.0** (`pc/export_kernels_9b.py`; 0.14.1 spills `swar_mv8_w4_r2_o5`); the app builds
+    with 0.14.1. `pc/gcn_emu.py` knows `vcc_lo/vcc_hi` as s_load operands.
+  - For the API state copies the 9B needs its dictation work memory: `/data/parakeet-v3-q4i.bin` (in `/data` now,
+    extracted from the 1.23 package, together with the Chatterbox TTS weights and `qwen3.5-9b-mtp.bin`).
+
+## Tests that need no console
+
+`tests/api_run_test.c` (9B and `-DGARLIC_27B`), `tests/swar_groups_test.c` (needs a kernels.bin argument),
+`tests/swar8_emu_test.py` (+ `pc/gcn_emu.py`), `tests/q27_emu_test.py`, `tests/tern_msad_emu_test.py`.
+Build the C ones with `zig cc` (Linux) - see each file's header. `pc/export_kernels_9b.py` rebuilds the 9B
+`kernels.bin`/`kernels64.bin`.
+
+## Pending decisions (the next work)
+
+1. **The "hero" 8/9B clove.** Options discussed:
+   - Qwen3.5-9B (upstream, complete: 64K ctx via TurboQuant 4-bit cache, MTP speculative decode 41-49 tok/s, tools,
+     Python runner, voice in/out) - the only feature-complete clove today.
+   - **Gemma 2 9B**: new engine path (alternating sliding-window-4096 / global attention, head_dim 256, GeGLU,
+     attention-logit softcap 50 + final softcap 30, (1+w) RMSNorm folded at conversion, 256K SentencePiece
+     tokenizer), tight memory on base PS4 (needs quantized cache + mixed precision like the 9B).
+   - **Gemma 3 4B**: modern, fits easily (1024-token sliding window on 5/6 layers); same class of new-path work.
+   - Llama 3.1 8B (have; 26 tok/s, 4K ctx): possible boosts = quantized KV, or 1B drafting the 3B (same tokenizer).
+   - Maple (reference/upstream-forks/maple: 20B MoE ternary, ~1B active, claimed ~104 tok/s) - study in the repo.
+2. **The bulb**: one app + `cloves/` manifest (name, ctx, model.idx, kernels.bin, tokenizer.bin, weights path) + a
+   Settings -> Model picker; switching restarts with that clove's assets (27B stays a separate program, like the
+   dual package). Cloves to start with: Qwen3.5-9B, Llama 3.2 1B/3B, Llama 3.1 8B (+ Gemma later).
+3. **UI/options** (cheap to add): `chat/settings.inc` pages are `SetRow[]` tables + `page_run()`, persisted in
+   `/data/garlic_settings.txt`. Candidate "Performance" page: prompt batching (`garlic_pf.txt`), 8-token SWAR
+   (`garlic_lotes.txt`), fixed table vs timed (`garlic_swar.txt`), TurboQuant (`garlic_tq.txt`), park files.
+4. Suggested GitHub header text: see the session's message (Jarlic LLM - "Garlic LLM, unbundled...").
+
+## Git / licence notes
+
+`NOTICE`, `CREDITS.md`, `LICENSE` kept; `LLAMA-NOTICE.md` for Meta's tokenizer files ("Built with Llama").
+`llama_port/README.md` is the build recipe (OpenOrbis + Zig 0.14.1; kernels 0.13.0). Don't put LAN details in
+the repo.
