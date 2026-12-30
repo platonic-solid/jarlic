@@ -76,10 +76,14 @@ Build the C ones with `zig cc` (Linux) - see each file's header. `pc/export_kern
 2. **The bulb**: one app + `cloves/` manifest (name, ctx, model.idx, kernels.bin, tokenizer.bin, weights path) + a
    Settings -> Model picker; switching restarts with that clove's assets (27B stays a separate program, like the
    dual package). Cloves to start with: Qwen3.5-9B, Llama 3.2 1B/3B, Llama 3.1 8B (+ Gemma later).
-3. **UI/options** (cheap to add): `chat/settings.inc` pages are `SetRow[]` tables + `page_run()`, persisted in
+3. **Brand assets** (`docs/brand/`, 119 MB, moved from `Downloads/jarlic-gui`): banners (dark/light), wordmarks,
+   logos, favicons/app icons/PWA icons, initializing/loading GIFs + MP4s, light-mode UI idea sketches with labels
+   (`ui-ideas/`), screen renders. Not wired into the build; candidates for README/web portal/light theme/PS4
+   icon0.png. The generator's `OLD/` folder and the phone photos stay out of the repo.
+4. **UI/options** (cheap to add): `chat/settings.inc` pages are `SetRow[]` tables + `page_run()`, persisted in
    `/data/garlic_settings.txt`. Candidate "Performance" page: prompt batching (`garlic_pf.txt`), 8-token SWAR
    (`garlic_lotes.txt`), fixed table vs timed (`garlic_swar.txt`), TurboQuant (`garlic_tq.txt`), park files.
-4. GitHub header: **done** (99e1087) — `docs/jarlic/jarlic-llm-banner.png` at the top of README ("Jarlic LLM /
+5. GitHub header: **done** (99e1087) — `docs/jarlic/jarlic-llm-banner.png` at the top of README ("Jarlic LLM /
    Garlic LLM, unbundled. Run Llama 3.x + Qwen3.5 on the PS4's GPU." + GPLv3 fork credit line, Built with Llama).
 
 ## Git / licence notes

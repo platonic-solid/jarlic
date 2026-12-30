@@ -109,6 +109,7 @@ Llama tokenizers are Meta's, under the Llama Community Licences — see [`LLAMA-
 
 ```text
 docs/jarlic/            this page, logo, icons, animation
+docs/brand/             generated brand assets: banners, wordmarks, logos, icons, loading GIFs/videos, light UI ideas
 docs/upstream-issues/   captured upstream issues #62, #63 (9B speed ideas)
 reference/upstream-forks/maple/   Fanom2813's Maple engine, reference only (GPLv3)
 llama_port/             plan notes + the first sketches (model_config.h, llama_forward.c, convert_llama_to_garlic.py)
