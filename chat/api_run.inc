@@ -2061,9 +2061,10 @@ static void api_job(ApiJob* job) {
                 break;
             }
             int nb;
-            if (has_tools && eng.gemma4 && (t == G4_TCALL || t == G4_TCALL_END)) {   // Gemma 4's call markers
-                bytes = (const uint8_t*)(t == G4_TCALL ? "<|tool_call>" : "<tool_call|>");
-                nb = t == G4_TCALL ? 12 : 12;
+            if (eng.gemma4 && (t == G4_TCALL || t == G4_TCALL_END || t == G4_QUOTE)) {   // Gemma 4's call markers
+                // and <|"|> (the quote of its arguments: a special token, its bytes are not in the token table)
+                bytes = (const uint8_t*)(t == G4_TCALL ? "<|tool_call>" : t == G4_TCALL_END ? "<tool_call|>" : "<|\"|>");
+                nb = t == G4_QUOTE ? 5 : 12;
             } else if (has_tools && !eng.llama && !eng.gemma4 && (t == TOOL_CALL || t == TOOL_CALL_END)) {   // (special tokens: their text, to be read)
                 bytes = (const uint8_t*)(t == TOOL_CALL ? "<tool_call>" : "</tool_call>");
                 nb = t == TOOL_CALL ? 11 : 12;
