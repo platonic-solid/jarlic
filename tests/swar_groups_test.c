@@ -54,12 +54,18 @@ typedef struct {
 static Disp dlog[64];
 static uint64_t cur[12];
 static int ndisp;
-static void dispatch(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
+static const GpuKernel* dispatch_go(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
     (void)e, (void)a;
-    if (ndisp == 64) return;
+    if (ndisp == 64) return k;
     memcpy(dlog[ndisp].v, cur, sizeof(cur));
     snprintf(dlog[ndisp].k, sizeof(dlog[ndisp].k), "%s", k ? k->name : "(none)");
     dlog[ndisp].groups = g, dlog[ndisp++].threads = t;
+    return k;
+}
+static void dispatch_wait(Engine* e, const GpuKernel* k) { (void)e, (void)k; }
+static void dispatch(Engine* e, const GpuKernel* k, uint64_t a, uint32_t g, uint32_t t) {
+    dispatch_go(e, k, a, g, t);
+    dispatch_wait(e, k);
 }
 static uint64_t test_args(const char* spec, ...) {
     va_list ap;

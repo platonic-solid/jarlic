@@ -993,7 +993,10 @@ static const char* prof_cur = "";
 #define PROF_TAG(s) ((void)0)
 #endif
 
-static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads) {
+// (upstream issue #63.1) dispatch_go writes a dispatch without its wait; dispatch_wait closes one or a run of them
+// (a CS_PARTIAL_FLUSH event, the caches dropped). A run of dispatches that write different rows of Y and read nothing
+// the others write needs one wait at the end: swar_groups (engine_swar.inc).
+static const GpuKernel* dispatch_go(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads) {
     uint32_t pgm[2] = {(uint32_t)(k->addr >> 8), (uint32_t)((k->addr >> 40) & 0xFF)};
     uint32_t rsrc[2] = {k->rsrc1, k->rsrc2};
     uint32_t nthr[3] = {threads, 1, 1};
@@ -1007,6 +1010,10 @@ static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t gro
     put(e, 1);
     put(e, 1);
     put(e, 1);
+    return k;
+}
+
+static void dispatch_wait(Engine* e, const GpuKernel* k) {
     pkt3(e, 0x46, 1, 0);   // EVENT_WRITE CS_PARTIAL_FLUSH: wait for the dispatch to finish...
     put(e, EV_CS_PARTIAL_FLUSH);
     acquire(e, COHER_TCL1_KCACHE);   // ...and drop stale L1 / scalar cache lines before the next one
@@ -1017,6 +1024,11 @@ static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t gro
         prof_n++;
     }
 #endif
+}
+
+static void dispatch(Engine* e, const GpuKernel* k, uint64_t kargs, uint32_t groups, uint32_t threads) {
+    dispatch_go(e, k, kargs, groups, threads);
+    dispatch_wait(e, k);
 }
 
 static uint64_t W(Engine* e, uint32_t idx) { return e->t[idx].gpu; }   // (engine_view.inc engine_place)
@@ -2060,7 +2072,7 @@ static void swar_tune_shape_as(Engine* e, const Tensor* shape, uint64_t w, int f
             begin(e);
             dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, n * (t.cols / 32), (uint64_t)0),
                      (n * (t.cols / 32) + 255) / 256, 256);
-            for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t, w, v, n, 0, e->pf_a, 0, 0);
+            for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t, w, v, n, 0, e->pf_a, 0, 0, 0);
             if (submit(e)) return;
             double dt = e->last_gpu_seconds / 3;
             float md = 0, mx = 0;
@@ -2109,10 +2121,10 @@ static void swar_tune_shape_as(Engine* e, const Tensor* shape, uint64_t w, int f
             dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, 8 * (t.cols / 32), (uint64_t)0),
                      (8 * (t.cols / 32) + 255) / 256, 256);
             if (v < 0) {
-                swar_chunk(e, &t8, w, 0, 4, 0, e->pf_a, 0, 0);
-                swar_chunk(e, &t8, w, 0, 4, 4, e->pf_a, 0, 0);
+                swar_chunk(e, &t8, w, 0, 4, 0, e->pf_a, 0, 0, 0);
+                swar_chunk(e, &t8, w, 0, 4, 4, e->pf_a, 0, 0, 0);
             } else {
-                for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t8, w, v, 8, 0, e->pf_a, 0, 0);
+                for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t8, w, v, 8, 0, e->pf_a, 0, 0, 0);
             }
             if (submit(e)) return;
             double dt = e->last_gpu_seconds / 3;

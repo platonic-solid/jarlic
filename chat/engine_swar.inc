@@ -108,19 +108,28 @@ static int swar_variant8(Engine* e, const Tensor* t) {
 
 // c tokens from row t0 (c = 1..4 with a variant of spec.h's, or 8 with one of swar8.h's). A split-K variant needs its
 // parts in yp: 16 rows of the tallest matrix up to SWAR_SPLIT_ROWS; else the plain 8 waves.
-static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c, uint32_t t0, uint64_t Y,
-                       uint32_t acc, uint64_t gate) {
+// go: dispatch_go only, no wait (issue #63.1: swar_groups starts the plain 8-token sets together, one wait after the
+// last). Returns the kernel that was dispatched (the sum's when split-K, else the chunk's): what dispatch_wait takes.
+static const GpuKernel* swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c, uint32_t t0, uint64_t Y,
+                                   uint32_t acc, uint64_t gate, int go) {
     uint32_t nb = t->cols / 32, S = c == 8 ? swar8_split[v] : swar_split[v];
     if (S > 1 && (t->rows > e->yp_rows || S * c > 16)) S = 1, v = c == 8 ? 0 : 1;
     const GpuKernel* k = c == 8 ? (t->fmt == 8 ? e->k_swar38 : e->k_swar8)[v]
                                 : (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][v];
     uint64_t y = Y + (uint64_t)t0 * t->rows * 4;
-    dispatch(e, k,
-             args(e, "ppppppuuup", w, w + t->scales, e->x8 + (uint64_t)t0 * t->cols * 4, e->dx8 + (uint64_t)t0 * nb * 4,
-                  e->init8 + (uint64_t)t0 * nb * 4, S > 1 ? e->yp : y, t->cols, t->rows, acc, gate),
-             t->rows / 128 * S, 64 * (c == 8 ? swar8_waves[v] : swar_waves[v]));
-    if (S > 1)
-        dispatch(e, e->k_sumsplit, args(e, "ppuuup", e->yp, y, c * t->rows, S, acc, gate), (c * t->rows + 255) / 256, 256);
+    uint64_t ka = args(e, "ppppppuuup", w, w + t->scales, e->x8 + (uint64_t)t0 * t->cols * 4,
+                       e->dx8 + (uint64_t)t0 * nb * 4, e->init8 + (uint64_t)t0 * nb * 4, S > 1 ? e->yp : y,
+                       t->cols, t->rows, acc, gate);
+    uint32_t groups = t->rows / 128 * S, threads = 64 * (c == 8 ? swar8_waves[v] : swar_waves[v]);
+    if (go) dispatch_go(e, k, ka, groups, threads);
+    else dispatch(e, k, ka, groups, threads);
+    if (S > 1) {
+        uint64_t sa = args(e, "ppuuup", e->yp, y, c * t->rows, S, acc, gate);
+        if (go) dispatch_go(e, e->k_sumsplit, sa, (c * t->rows + 255) / 256, 256);
+        else dispatch(e, e->k_sumsplit, sa, (c * t->rows + 255) / 256, 256);
+        return e->k_sumsplit;
+    }
+    return k;
 }
 
 // The n rows whose int8 form is in x8 / dx8 / init8: groups of 8 while 8 are left (when the shape has an 8-token
@@ -128,11 +137,21 @@ static void swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c
 static void swar_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t n, uint64_t Y, uint32_t acc, uint64_t gate) {
     uint32_t t0 = 0;
     int v8 = n >= 8 ? swar_variant8(e, t) : -1;
-    if (v8 >= 0)
-        for (; n - t0 >= 8; t0 += 8) swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate);
+    if (v8 >= 0) {
+        // the plain 8-token sets (no split-K) started together, one wait after the last (issue #63.1): each writes
+        // its own rows of Y and reads nothing the others write
+        int S = swar8_split[v8];
+        if (S > 1 && (t->rows > e->yp_rows || S * 8 > 16)) S = 1;
+        if (S == 1 && n - t0 >= 8) {
+            const GpuKernel* k = NULL;
+            for (; n - t0 >= 8; t0 += 8) k = swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate, 1);
+            dispatch_wait(e, k);
+        }
+        for (; n - t0 >= 8; t0 += 8) swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate, 0);
+    }
     for (; t0 < n; t0 += 4) {
         uint32_t c = n - t0 < 4 ? n - t0 : 4;
-        swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate);
+        swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate, 0);
     }
 }
 
