@@ -344,7 +344,10 @@ def retire(w, q, keep):
                 w.v[r][m] = vals[i][m]
         else:
             for i, r in enumerate(regs):
-                w.s[r] = vals[i]
+                if isinstance(r, int):
+                    w.s[r] = vals[i]
+                else:   # (a special register: vcc_lo, vcc_hi, ...)
+                    w.sset(r, int(vals[i]))
 
 
 def waitcnt(w, inst):
@@ -398,14 +401,26 @@ def exec_inst(w, inst, mem, lds):
              "s_load_dwordx16": 16}[op]
         addr = w.sget64(a[1])
         r = reg_range(a[2])
-        off = int(w.s[r[1]]) if r else Wave.lit(a[2]) * 4      # immediate offsets count dwords on gfx7
+        if r:
+            off = int(w.s[r[1]])
+        elif a[2] in ("vcc_lo", "vcc_hi"):   # (vcc_lo / vcc_hi as an SGPR; LLVM uses them at tight SGPR budgets)
+            off = w.sget(a[2])
+        else:
+            off = Wave.lit(a[2]) * 4      # immediate offsets count dwords on gfx7
         addr += off
         mem.check(np.array([addr]), 4 * n)
         vals = [int(x) for x in mem.read(addr, n, np.uint32)]
         d = reg_range(a[0])
-        regs = list(range(d[1], d[1] + n))
-        for rr in regs:
-            w.s[rr] = POISON
+        if d:
+            regs = list(range(d[1], d[1] + n))
+            for rr in regs:
+                w.s[rr] = POISON
+        else:                             # the same registers as a destination: vcc_lo, vcc_hi, or vcc (vcc_lo, vcc_hi)
+            regs = ["vcc_lo", "vcc_hi"] if a[0] == "vcc" else [a[0]]
+            if len(regs) != n:
+                raise EmuError(f"bad scalar load destination {a[0]}")
+            for rr in regs:
+                w.sset(rr, POISON)
         w.smq.append(("s", regs, vals, None))
         w.pc += 1
         return

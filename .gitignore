@@ -9,3 +9,6 @@ toolchain/
 models/
 third_party/
 pc/fonts_libres/
+
+# macOS
+.DS_Store

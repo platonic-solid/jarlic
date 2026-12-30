@@ -45,6 +45,17 @@ void quant_x8(global const float* restrict x, global int* restrict x8, global fl
 // acc += p * x (signed 24-bit operands, low 32 bits of the product); x from an SGPR, read directly by the VALU.
 #define SWAR_MAD(acc, p, xs) __asm__("v_mad_i32_i24 %0, %1, %2, %0" : "+v"(acc) : "v"(p), "s"(xs))
 
+// Load-ahead of the activations (issue #62.2): the 16 activations of a half block are loaded with one s_load_dwordx16
+// into 16 SGPRs (xv below), the next step's load requested before this step's 16 products, two buffers taking turns.
+// The products are volatile too, so that LLVM keeps them after the wait: SWAR_MAD16 is 16 products of a half block
+// (p[0..15], a row A | row B pair per column, times the half's 16 activations).
+typedef uint uint16v __attribute__((ext_vector_type(16)));
+#define SWP_LOAD16(d, base, off) __asm__ volatile("s_load_dwordx16 %0, %1, %2" : "=&s"(d) : "s"(base), "s"(off))
+#define SWP_WAIT(d) __asm__ volatile("s_waitcnt lgkmcnt(0)" : "+s"(d))
+#define SWP_MAD(acc, p, xs) __asm__ volatile("v_mad_i32_i24 %0, %1, %2, %0" : "+v"(acc) : "v"(p), "s"(xs))
+#define SWP_MAD16(acc, p, xv)                                                                                         \
+    _Pragma("unroll") for (uint j_ = 0; j_ < 16; j_++) SWP_MAD(acc, (p)[j_], (xv)[j_])
+
 // The tile and split part a workgroup takes. The 8-token kernels (shaders/swar8.h) override this to run 1 << lg
 // sets of N tokens a dispatch (issue #63.2), lg in acc's bits 8+; all others keep it.
 #define SWAR_TILE(N, SPLIT) uint tile = GID / (SPLIT), sp_ = GID % (SPLIT);
@@ -72,19 +83,29 @@ void quant_x8(global const float* restrict x, global int* restrict x8, global fl
             half2v s2 = sp[(ulong)b * 64];                                                                        \
             float dA = (float)s2.x, dB = (float)s2.y;                                                             \
             uint ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};                                        \
-            int p[32];                                                                                            \
-            _Pragma("unroll") for (uint k = 0; k < 8; k++) {                                                      \
-                p[4 * k] = (int)(ws[k] & 0x000F000Fu);                                                            \
-                p[4 * k + 1] = (int)((ws[k] >> 4) & 0x000F000Fu);                                                 \
-                p[4 * k + 2] = (int)((ws[k] >> 8) & 0x000F000Fu);                                                 \
-                p[4 * k + 3] = (int)((ws[k] >> 12) & 0x000F000Fu);                                                \
+            uint16v xv[2];                                                                                        \
+            int p[16], a[N];                                                                                      \
+            _Pragma("unroll") for (uint t = 0; t < (N); t++) a[t] = init[t * nb + b];                             \
+            ulong xa = (ulong)(x8 + (ulong)b * 32);                                                               \
+            SWP_LOAD16(xv[0], xa, 0u);                                                                            \
+            _Pragma("unroll") for (uint i = 0; i < 2 * (N); i++) {                                                \
+                uint t = i % (N), n = i + 1;                                                                      \
+                SWP_WAIT(xv[i & 1]);                                                                              \
+                if (n < 2 * (N)) SWP_LOAD16(xv[n & 1], xa + (n / (N)) * 64, (n % (N)) * cols * 4);                \
+                if (t == 0) {   /* the half's weights, unpacked once for all tokens */                            \
+                    _Pragma("unroll") for (uint k = 0; k < 4; k++) {                                              \
+                        uint wk = ws[(i / (N)) * 4 + k];                                                          \
+                        p[4 * k] = (int)(wk & 0x000F000Fu);                                                       \
+                        p[4 * k + 1] = (int)((wk >> 4) & 0x000F000Fu);                                            \
+                        p[4 * k + 2] = (int)((wk >> 8) & 0x000F000Fu);                                            \
+                        p[4 * k + 3] = (int)((wk >> 12) & 0x000F000Fu);                                           \
+                    }                                                                                             \
+                }                                                                                                 \
+                SWP_MAD16(a[t], p, xv[i & 1]);                                                                    \
             }                                                                                                     \
             _Pragma("unroll") for (uint t = 0; t < (N); t++) {                                                    \
-                global const int* xb = x8 + (ulong)t * cols + b * 32;                                             \
-                int a = init[t * nb + b];                                                                         \
-                _Pragma("unroll") for (uint j = 0; j < 32; j++) SWAR_MAD(a, p[j], xb[j]);                        \
-                int lo = (a << 16) >> 16;                                                                         \
-                int hi = a - lo; /* 65536 * sum for row B; the 1/65536 goes in at the end */                      \
+                int lo = (a[t] << 16) >> 16;                                                                      \
+                int hi = a[t] - lo; /* 65536 * sum for row B; the 1/65536 goes in at the end */                   \
                 float d = dx[t * nb + b];                                                                         \
                 accA[t] += (float)lo * (dA * d);                                                                  \
                 accB[t] += (float)hi * (dB * d);                                                                  \
@@ -156,20 +177,38 @@ typedef uint uint2v __attribute__((ext_vector_type(2)));
             half2v s2 = sp[(ulong)b * 64];                                                                        \
             float dA = (float)s2.x, dB = (float)s2.y;                                                             \
             uint ws[6] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y};                                                    \
-            int p[32];                                                                                            \
-            _Pragma("unroll") for (uint k = 0; k < 6; k++) {                                                      \
-                _Pragma("unroll") for (uint i = 0; i < 5; i++) p[5 * k + i] = (int)((ws[k] >> (3 * i)) & 0x00070007u); \
+            uint16v xv[2];                                                                                        \
+            int p[16], a[N];                                                                                      \
+            _Pragma("unroll") for (uint t = 0; t < (N); t++) a[t] = init[t * nb + b] >> 1;                        \
+            ulong xa = (ulong)(x8 + (ulong)b * 32);                                                               \
+            SWP_LOAD16(xv[0], xa, 0u);                                                                            \
+            _Pragma("unroll") for (uint i = 0; i < 2 * (N); i++) {                                                \
+                uint t = i % (N), n = i + 1;                                                                      \
+                SWP_WAIT(xv[i & 1]);                                                                              \
+                if (n < 2 * (N)) SWP_LOAD16(xv[n & 1], xa + (n / (N)) * 64, (n % (N)) * cols * 4);                \
+                if (t == 0) {   /* the half's weights (columns 0..15 or 16..31), unpacked once for all tokens */  \
+                    if ((i / (N)) == 0) {                                                                         \
+                        _Pragma("unroll") for (uint k = 0; k < 3; k++)                                            \
+                            _Pragma("unroll") for (uint j = 0; j < 5; j++)                                        \
+                                p[5 * k + j] = (int)((ws[k] >> (3 * j)) & 0x00070007u);                           \
+                        p[15] = (int)(ws[3] & 0x00070007u);                                                       \
+                    } else {                                                                                      \
+                        _Pragma("unroll") for (uint j = 0; j < 4; j++)                                            \
+                            p[j] = (int)((ws[3] >> (3 * (j + 1))) & 0x00070007u);                                 \
+                        _Pragma("unroll") for (uint k = 0; k < 2; k++)                                            \
+                            _Pragma("unroll") for (uint j = 0; j < 5; j++)                                        \
+                                p[4 + 5 * k + j] = (int)((ws[4 + k] >> (3 * j)) & 0x00070007u);                   \
+                        p[14] = (int)(((ws[0] >> 15) & 0x00010001u) | ((ws[1] >> 14) & 0x00020002u) |             \
+                                      ((ws[2] >> 13) & 0x00040004u));                                             \
+                        p[15] = (int)(((ws[3] >> 15) & 0x00010001u) | ((ws[4] >> 14) & 0x00020002u) |             \
+                                      ((ws[5] >> 13) & 0x00040004u));                                             \
+                    }                                                                                             \
+                }                                                                                                 \
+                SWP_MAD16(a[t], p, xv[i & 1]);                                                                    \
             }                                                                                                     \
-            p[30] = (int)(((ws[0] >> 15) & 0x00010001u) | ((ws[1] >> 14) & 0x00020002u) |                        \
-                          ((ws[2] >> 13) & 0x00040004u));                                                         \
-            p[31] = (int)(((ws[3] >> 15) & 0x00010001u) | ((ws[4] >> 14) & 0x00020002u) |                        \
-                          ((ws[5] >> 13) & 0x00040004u));                                                         \
             _Pragma("unroll") for (uint t = 0; t < (N); t++) {                                                    \
-                global const int* xb = x8 + (ulong)t * cols + b * 32;                                             \
-                int a = init[t * nb + b] >> 1;                                                                    \
-                _Pragma("unroll") for (uint j = 0; j < 32; j++) SWAR_MAD(a, p[j], xb[j]);                        \
-                int lo = (a << 16) >> 16;                                                                         \
-                int hi = a - lo;                                                                                  \
+                int lo = (a[t] << 16) >> 16;                                                                      \
+                int hi = a[t] - lo; /* 65536 * sum for row B; the 1/65536 goes in at the end */                   \
                 float d = dx[t * nb + b];                                                                         \
                 accA[t] += (float)lo * (dA * d);                                                                  \
                 accB[t] += (float)hi * (dB * d);                                                                  \

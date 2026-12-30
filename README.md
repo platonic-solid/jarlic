@@ -49,8 +49,10 @@ follow-up, and the console's own chat screen.
 | Tool calls: `{"name":…, "parameters":…}` reply → OpenAI `tool_calls`; tools JSON in the first user message | works |
 
 `perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`): #63.1 and
-#63.2 are in (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch), and #62.1 (the API
-writes the question's copy to its file once a run and keeps the tips in the work memory).
+#63.2 are in (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch), #62.2 (the SWAR
+kernels load the activations ahead: `s_load_dwordx16` into two 16-SGPR buffers; all but `swar_mv8_w4_r2_o5`, which
+spills at 5 waves a SIMD, and the attention q, k, v now run the load-ahead `w4_r2` as the issue measured), and
+#62.1 (the API writes the question's copy to its file once a run and keeps the tips in the work memory).
 
 ## How the Llama path differs from Qwen3.5
 
