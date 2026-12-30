@@ -44,6 +44,7 @@ OUT = ROOT / "build" / "chat"
 PKGDIR = OUT / "pkg"
 B27 = "--27b" in sys.argv
 DUAL = "--dual" in sys.argv
+LLAMA = "--llama" in sys.argv   # Jarlic: the Llama model (chat/assets_llama)
 if DUAL and (B27 or "--4b" in sys.argv):
     sys.exit("--dual is the package with the 9B and the 27B: not with --27b or --4b")
 if "--4b" in sys.argv:
@@ -62,6 +63,10 @@ if "--test" in sys.argv:
     REMOTE = "/data/pkg/Garlic-LLM-test.pkg"
     if B27:   # (its own test title, so the 9B's test app stays installed)
         TITLE_ID, SUFFIX, REMOTE = "PSAI00029", "29", "/data/pkg/Garlic-LLM-27B-test.pkg"
+if LLAMA:   # Jarlic: its own title, beside the Garlic apps; assets_llama = kernels.bin (shaders/llama.cl), model.idx
+            # (PML1, pc/convert_llama.py), tokenizer.bin (the Llama tokenizer)
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Jarlic Llama test", "0.1", "PSAI00010", "10"
+    REMOTE = "/data/pkg/Jarlic-Llama-test.pkg"
 FULL = "--full" in sys.argv
 # Flexible memory declared in the program (MiB), or None for the kernel's defaults (448 MiB flexible, no extended
 # memory). The 9B keeps the 448 MiB it always had: the dictation's weights (Parakeet or Nemotron, ~339 MiB), which
@@ -286,7 +291,8 @@ def main():
                     ignore=shutil.ignore_patterns("__pycache__", *(NOT_27B if B27 else [])))
     # the 9B: kernels.bin (chat_lab.cl), model.idx, mtp.idx; the 4B: model.idx (its kernels.bin is chat/assets');
     # the 27B: kernels.bin (q27.cl), model.idx
-    for f in (ROOT / "chat" / ("assets_4b" if "--4b" in sys.argv else "assets_27b" if B27 else "assets_9b")).iterdir():
+    for f in (ROOT / "chat" / ("assets_4b" if "--4b" in sys.argv else "assets_27b" if B27 else "assets_llama" if LLAMA
+                                 else "assets_9b")).iterdir():
         shutil.copy(f, PKGDIR / "assets" / f.name)
     if DUAL:   # the 27B's own files, where its program looks in this package (chat/main.c DUAL_ASSETS_27B)
         (PKGDIR / "assets" / "27b").mkdir()
