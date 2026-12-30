@@ -1,6 +1,6 @@
 """Jarlic's brand assets from docs/jarlic/jarlic-logo.png and jarlic.gif (Pillow):
 
-  chat/assets/logo.bin        PIMG: the 48x48 and 168x168 logo (ui.c images_load)
+  chat/assets/logo.bin        PIMG: the 64x64 and 168x168 logo (ui.c images_load)
   chat/assets/splash.bin      PSPL: the gif's frames (RGBA, u16 w,h, u16 n, u16 ms a frame) -- draw_loading plays
                               them once, then shows the logo
   chat/sce_sys/icon0.png      512x512 home-screen icon
@@ -31,8 +31,12 @@ def splash():
     n = getattr(im, "n_frames", 1)
     dur = int(im.info.get("duration", 100))
     frames = []
+    import numpy as np
     for i in range(n):
-        im.seek(i); frames.append(im.convert("RGBA").tobytes())
+        im.seek(i)
+        a = np.asarray(im.convert("RGB")).astype(np.int16)
+        alpha = np.where(a.min(axis=2) > 236, 0, 255).astype(np.uint8)   # the near-white background -> transparent
+        frames.append(np.dstack([a.astype(np.uint8), alpha]).tobytes())
     w, h = im.size
     out = b"PSPL" + struct.pack("<HHHH", w, h, n, dur) + b"".join(frames)
     (OUT / "splash.bin").write_bytes(out)
@@ -48,4 +52,4 @@ def sys():
     print("icon0.png, pic1.png")
 
 if __name__ == "__main__":
-    pimg((48, 168)); splash(); sys()
+    pimg((64, 168)); splash(); sys()

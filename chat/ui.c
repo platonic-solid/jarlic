@@ -2479,7 +2479,7 @@ static int chip(int x_right, int cy, const char* text, uint32_t color, uint32_t 
 static void draw_header(const ChatView* v) {
     draw_image(&logo_s, 64, (HEADER_H - logo_s.h) / 2 - 2, 255);
     int tx = 64 + (logo_s.w ? logo_s.w + 14 : 0);
-    tx = draw_str(&font_big, tx, (HEADER_H - font_big.line) / 2, "Garlic", 0xFFFFFF);
+    tx = draw_str(&font_big, tx, (HEADER_H - font_big.line) / 2, "Jarlic", 0xFFFFFF);
     draw_str(&font_big, tx + font_big.space, (HEADER_H - font_big.line) / 2, "LLM", C_ACCENT_HI);
     int cy = HEADER_H / 2, x = SCREEN_W - 64;
     char a[24], b[24], ctx[96];

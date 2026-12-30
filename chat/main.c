@@ -571,6 +571,7 @@ static void loading(void* user, float frac, const char* what) {
     double t = now();
     if (frac < 1.0f && t - last < 0.05) return;
     last = t;
+    ui_llama = eng.llama;   // Jarlic: the credits line (set again here: the first loading runs inside engine_init)
     draw_loading(frac, user ? (const char*)user : what);
     present();
 }
