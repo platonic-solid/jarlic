@@ -544,7 +544,13 @@ static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think
         api_trim(&content);
         if (api_role_is(role, "tool")) {   // a tool's result: an ipython turn, as the template writes it
             n = api_l3_header(api_ids, n, cap, "ipython");
-            if (content.p) n = encode_into(api_ids, n, cap, content.p);
+            if (content.p) {   // the template writes the content as JSON (a string: quoted)
+                Sb qj;
+                sb_init(&qj);
+                sb_json_str(&qj, content.p, content.n);
+                if (!qj.oom) n = encode_into(api_ids, n, cap, qj.p);
+                sb_free(&qj);
+            }
         } else {
             n = api_l3_header(api_ids, n, cap, assistant ? "assistant" : "user");
             Sb txt;   // the tools' preamble and the message's text as one (BPE merges across the seam: "}\n\n")
@@ -1394,7 +1400,7 @@ static void api_job(ApiJob* job) {
                 break;
             }
             int nb;
-            if (has_tools && (t == TOOL_CALL || t == TOOL_CALL_END)) {   // (special tokens: their text, to be read)
+            if (has_tools && !eng.llama && (t == TOOL_CALL || t == TOOL_CALL_END)) {   // (special tokens: their text, to be read)
                 bytes = (const uint8_t*)(t == TOOL_CALL ? "<tool_call>" : "</tool_call>");
                 nb = t == TOOL_CALL ? 11 : 12;
             } else {
