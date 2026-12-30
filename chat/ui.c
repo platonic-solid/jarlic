@@ -1435,6 +1435,13 @@ typedef struct {
     const uint8_t* px;
 } Image;
 static Image logo_s, logo_l;
+// Jarlic: the loading screen's animation (assets/splash.bin: "PSPL", u16 w, h, n, ms a frame; RGBA frames): played
+// once from the first loading screen, then the logo + title as before
+int ui_llama;
+double now(void);
+static uint8_t* splash_px;
+static int sw, sh, sn, sdur;
+static double splash_t0;
 
 static int images_load(const char* path) {
     size_t size;
@@ -1499,6 +1506,16 @@ int ui_init(const char* dir) {
     font_bold.embolden = font_head.embolden = 1;
     snprintf(path, sizeof(path), "%s/logo.bin", dir);
     if (images_load(path)) say("logo.bin missing");
+    snprintf(path, sizeof(path), "%s/splash.bin", dir);
+    size_t ssz = 0;
+    splash_px = read_all(path, &ssz);
+    if (splash_px && ssz > 12 && !memcmp(splash_px, "PSPL", 4)) {
+        uint16_t v[4];
+        memcpy(v, splash_px + 4, 8);
+        sw = v[0], sh = v[1], sn = v[2], sdur = v[3] ? v[3] : 100;
+        if ((size_t)ssz < 12 + (size_t)sw * sh * 4 * (size_t)sn) sn = 0;
+    } else
+        sn = 0;
     make_background();
     return 0;
 }
@@ -2588,10 +2605,10 @@ static void draw_empty(const ChatView* v) {
     circle(cx, y + logo_l.h / 2, 92, 0, C_ACCENT_HI, 26);
     draw_image(&logo_l, cx - logo_l.w / 2, y, 255);
     y += logo_l.h + 26;
-    int w1 = str_width(&font_big, "Garlic"), w2 = str_width(&font_big, "LLM");
-    int x = cx - (w1 + font_big.space + w2) / 2;
-    x = draw_str(&font_big, x, y, "Garlic", 0xFFFFFF);
-    draw_str(&font_big, x + font_big.space, y, "LLM", C_ACCENT_HI);
+    int w1 = str_width(&font_big, "Jar"), w2 = str_width(&font_big, "lic");
+    int x = cx - (w1 + w2) / 2;
+    x = draw_str(&font_big, x, y, "Jar", 0xFFFFFF);
+    draw_str(&font_big, x, y, "lic", C_ACCENT_HI);
     y += font_big.line + 14;
     char line_[160];
     snprintf(line_, sizeof(line_), tr(S_TAGLINE), v->model ? v->model : "");
@@ -2747,15 +2764,22 @@ static void brand_block(int y) {
     circle(cx, y + logo_l.h / 2, 98, 0, C_ACCENT_HI, 22);
     draw_image(&logo_l, cx - logo_l.w / 2, y, 255);
     y += logo_l.h + 28;
-    int w1 = str_width(&font_big, "Garlic"), w2 = str_width(&font_big, "LLM");
-    int x = cx - (w1 + font_big.space + w2) / 2;
-    x = draw_str(&font_big, x, y, "Garlic", 0xFFFFFF);
-    draw_str(&font_big, x + font_big.space, y, "LLM", C_ACCENT_HI);
+    int w1 = str_width(&font_big, "Jar"), w2 = str_width(&font_big, "lic");
+    int x = cx - (w1 + w2) / 2;
+    x = draw_str(&font_big, x, y, "Jar", 0xFFFFFF);
+    draw_str(&font_big, x, y, "lic", C_ACCENT_HI);
 }
 
 void draw_loading(float frac, const char* what) {
     plain_background();
-    brand_block(270);
+    // Jarlic: the splash animation once (elapsed time), then the logo + title
+    if (sn > 0 && !splash_t0) splash_t0 = now();
+    int af = sn > 0 && splash_t0 ? (int)((now() - splash_t0) / (sdur / 1000.0)) : sn;
+    if (sn > 0 && af < sn) {
+        Image im = {sw, sh, splash_px + 12 + (size_t)af * sw * sh * 4};
+        draw_image(&im, (SCREEN_W - sw) / 2, 190, 255);
+    } else
+        brand_block(270);
     int cx = SCREEN_W / 2, y = 600, w = 560;
     rrect(cx - w / 2, y, w, 10, 5, 0x12264A, 255);
     int fw = (int)(w * clamp01(frac));
@@ -2772,7 +2796,8 @@ void draw_loading(float frac, const char* what) {
 #ifdef GARLIC_27B   // (no voice: no Chatterbox)
     draw_center(&font_small, cx, ccy, "Ternary Bonsai  ·  Qwen3.5  ·  Parakeet  ·  Nemotron", C_TEXT_MUTED);
 #else
-    draw_center(&font_small, cx, ccy, "Qwen3.5  ·  Parakeet  ·  Nemotron  ·  Chatterbox", C_TEXT_MUTED);
+    if (ui_llama) draw_center(&font_small, cx, ccy, "Jarlic  ·  Llama 3.2  ·  PS4 GPU", C_TEXT_MUTED);
+    else draw_center(&font_small, cx, ccy, "Qwen3.5  ·  Parakeet  ·  Nemotron  ·  Chatterbox", C_TEXT_MUTED);
 #endif
 }
 

@@ -126,6 +126,7 @@ void ui_font_stats(unsigned* reads, unsigned* failed);
 void msgs_drop_old(int keep);
 extern int ui_alloc_fail_every;   // (tests: every Nth allocation of the text fails)
 void draw_loading(float frac, const char* what);
+extern int ui_llama;   // Jarlic: 1 when a Llama model runs (the loading screen's credits)
 void draw_error(const char* what);
 extern int ui_error_other;   // (main.c show_error, the package with both models) its footer: Cross opens the other one
 // The models folder (main.c): the list of models to start (names[0] is the built-in one), a smaller line under each

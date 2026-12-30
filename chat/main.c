@@ -139,7 +139,7 @@ uint8_t* read_all(const char* path, size_t* size) {
     return buf;
 }
 
-static double now(void) { return (double)sceKernelReadTsc() / sceKernelGetTscFrequency(); }
+double now(void) { return (double)sceKernelReadTsc() / sceKernelGetTscFrequency(); }
 
 // ---- screen ------------------------------------------------------------------------------------------------------
 
@@ -3139,6 +3139,7 @@ int main(void) {
 #endif
     if (engine_init(&eng, eng_assets, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
     tok.num3 = eng.llama ? 1 : 0;   // Jarlic: the Llama tokenizer's digit rule (up to 3 digits a pre-token)
+    ui_llama = eng.llama;   // Jarlic: the loading screen's credits and brand
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
         "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)((eng.mem_size + eng.mem_msad) >> 20),
         eng.tq ? "TurboQuant 4-bit" : eng.llama ? "fp16 k + v" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
