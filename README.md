@@ -48,7 +48,8 @@ follow-up, and the console's own chat screen.
 | Llama 3.x chat template (API + chat screen, `<|eot_id|>` / `<|eom_id|>` stops) | works |
 | Tool calls: `{"name":…, "parameters":…}` reply → OpenAI `tool_calls`; tools JSON in the first user message | works |
 
-`perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`).
+`perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`): #63.1 and
+#63.2 are in (the plain 8-token SWAR sets start together, one wait, up to 4 sets a dispatch).
 
 ## How the Llama path differs from Qwen3.5
 
@@ -119,6 +120,11 @@ python build_chat.py --llama                     # build/chat/IV0000-PSAI00010_0
 ```
 
 Weights for the console go to `/data/llama-3.2-3b-q4i.bin` (the path the PML1 index names).
+
+The 9B's kernel set (`pc/export_kernels_9b.py` → `chat/assets_9b/kernels*.bin`) is built with **Zig 0.13.0**:
+0.14.1's LLVM spills `swar_mv8_w4_r2_o5` (116 bytes of scratch, which `pc/gpu.py` refuses to export); 0.13.0
+reproduces the committed `kernels.bin` byte for byte. The app itself builds with 0.14.1 (see
+[`llama_port/README.md`](llama_port/README.md)).
 
 ## Licence
 
