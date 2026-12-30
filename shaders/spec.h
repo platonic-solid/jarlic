@@ -45,6 +45,10 @@ void quant_x8(global const float* restrict x, global int* restrict x8, global fl
 // acc += p * x (signed 24-bit operands, low 32 bits of the product); x from an SGPR, read directly by the VALU.
 #define SWAR_MAD(acc, p, xs) __asm__("v_mad_i32_i24 %0, %1, %2, %0" : "+v"(acc) : "v"(p), "s"(xs))
 
+// The tile and split part a workgroup takes. The 8-token kernels (shaders/swar8.h) override this to run 1 << lg
+// sets of N tokens a dispatch (issue #63.2), lg in acc's bits 8+; all others keep it.
+#define SWAR_TILE(N, SPLIT) uint tile = GID / (SPLIT), sp_ = GID % (SPLIT);
+
 // Y[t][rows] (+)= W x_t for t < N tokens with one read and one unpacking of the weights. Group = WAVES waves = one
 // tile of 128 rows; wave w takes blocks w, w + WAVES, ... SPLIT > 1 (split-K): group g = tile g / SPLIT, part
 // s = g % SPLIT takes blocks s * WAVES + w, then every WAVES * SPLIT, and writes its partial sums to
@@ -58,7 +62,7 @@ void quant_x8(global const float* restrict x, global int* restrict x8, global fl
         if (gate && *gate) return;                                                                                \
         uint l = LID & 63, nb = cols / 32;                                                                        \
         uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                                       \
-        uint tile = GID / (SPLIT), sp_ = GID % (SPLIT);                                                          \
+        SWAR_TILE(N, SPLIT)                                                                                      \
         global const uint4v* wp = w + (ulong)tile * nb * 128 + l;                                                  \
         global const half2v* sp = sc + (ulong)tile * nb * 64 + l;                                                  \
         float accA[N], accB[N];                                                                                   \
@@ -140,7 +144,7 @@ typedef uint uint2v __attribute__((ext_vector_type(2)));
         if (gate && *gate) return;                                                                                \
         uint l = LID & 63, nb = cols / 32;                                                                        \
         uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                                       \
-        uint tile = GID / (SPLIT), sp_ = GID % (SPLIT);                                                          \
+        SWAR_TILE(N, SPLIT)                                                                                      \
         global const uint* wt = w + (ulong)tile * nb * 384;                                                       \
         global const half2v* sp = sc + (ulong)tile * nb * 64 + l;                                                  \
         float accA[N], accB[N];                                                                                   \

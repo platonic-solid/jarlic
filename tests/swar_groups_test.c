@@ -3,10 +3,11 @@
 // Groups of 8 tokens while 8 are left when the shape has an 8-token variant (swar_tune's v8), the rest in groups of
 // up to 4 as before; none of 8 when kernels.bin lacks them, /data/garlic_lotes.txt turned them off, the shape was not
 // timed, its variant is missing for the format, or swar_fixed is set. Split-K with 8 tokens: the parts go to yp and
-// sum_split adds 8 rows; a matrix taller than yp's rows runs the plain 8 waves instead. The fixed table (swar_base):
-// variants that exist for each format and fit each shape, in the kernels.bin given, for every q4s / q3s shape of
-// chat/assets_9b/model.idx; /data/garlic_swar.txt's modes; swar_pick keeps the table's variant only when it ran and
-// matched, and times the shape otherwise.
+// sum_split adds 8 rows; a matrix taller than yp's rows runs the plain 8 waves instead. Up to swar8_sets[v8] sets of
+// 8 tokens share a dispatch (issue #63.2: groups multiplied by 1 << lg, lg in acc's bits 8+); split-K keeps one set
+// a dispatch. The fixed table (swar_base): variants that exist for each format and fit each shape, in the
+// kernels.bin given, for every q4s / q3s shape of chat/assets_9b/model.idx; /data/garlic_swar.txt's modes; swar_pick
+// keeps the table's variant only when it ran and matched, and times the shape otherwise.
 // Build and run (from the repository's root):
 //   zig cc -std=gnu99 -Wall -Wextra -g -O1 -I chat tests/swar_groups_test.c -o build/swar_groups_test.exe && build/swar_groups_test.exe chat/assets_9b/kernels.bin
 // The argument (optional): a kernels.bin whose kernel names stand for "what kernels.bin has"; without it, the names
@@ -186,11 +187,32 @@ int main(int argc, char** argv) {
         CHECK(!E.k_swar38[v] || !strcmp(E.k_swar38[v]->name, nm));
     }
 
-    // down, 32 rows (a batch of the prompt): quant_x8 once, then 4 reads of 8 with w8_r4
+    // down, 32 rows (a batch of the prompt): quant_x8 once, then the 4 sets of 8 in one dispatch of w8_r4 (lg 2: 4
+    // sets, 32 tiles x 4 groups, lg in acc's bits 8+)
     setup(1);
     swar_mm(&E, DOWN, 0x900000000ull, Y0, 32, 1, 0);
-    CHECK(ndisp == 5 && !strcmp(dlog[0].k, "quant_x8") && dlog[0].v[0] == 0x900000000ull && dlog[0].v[4] == 32 * 384);
-    for (int g = 0; g < 4; g++) CHECK(is_mv(1 + g, "swar_mv8_w8_r4", DOWN, 8 * g, yrow(DOWN, 8 * g), 32, 512, 1, 0));
+    CHECK(ndisp == 2 && !strcmp(dlog[0].k, "quant_x8") && dlog[0].v[0] == 0x900000000ull && dlog[0].v[4] == 32 * 384);
+    CHECK(is_mv(1, "swar_mv8_w8_r4", DOWN, 0, Y0, 32 * 4, 512, 1 | (2 << 8), 0));
+
+    // 24 rows: 3 sets of 8: 2 sets in one dispatch (lg 1), then 1
+    setup(1);
+    swar_mm(&E, DOWN, 0x900000000ull, Y0, 24, 0, 0);
+    CHECK(ndisp == 3 && is_mv(1, "swar_mv8_w8_r4", DOWN, 0, Y0, 32 * 2, 512, 1 << 8, 0) &&
+          is_mv(2, "swar_mv8_w8_r4", DOWN, 16, yrow(DOWN, 16), 32, 512, 0, 0));
+
+    // 40 rows: 5 sets of 8: 4 in one dispatch (lg 2), then 1
+    setup(1);
+    swar_mm(&E, DOWN, 0x900000000ull, Y0, 40, 0, 0);
+    CHECK(ndisp == 3 && is_mv(1, "swar_mv8_w8_r4", DOWN, 0, Y0, 32 * 4, 512, 2 << 8, 0) &&
+          is_mv(2, "swar_mv8_w8_r4", DOWN, 32, yrow(DOWN, 32), 32, 512, 0, 0));
+
+    // w4_r2_o5 (the attention's q, k, v): at most 2 sets a dispatch (4 waves: 256 threads), so 32 rows are 2
+    // dispatches of 2 sets
+    setup(1);
+    E.swar_tab[0].v8 = 2;
+    swar_mm(&E, DOWN, 0x900000000ull, Y0, 32, 0, 0);
+    CHECK(ndisp == 3 && is_mv(1, "swar_mv8_w4_r2_o5", DOWN, 0, Y0, 32 * 2, 256, 1 << 8, 0) &&
+          is_mv(2, "swar_mv8_w4_r2_o5", DOWN, 16, yrow(DOWN, 16), 32 * 2, 256, 1 << 8, 0));
 
     // 13 rows: 8, then 4 with s2 (parts in yp, sum_split adds 4 rows), then 1 with w8
     setup(1);
@@ -214,11 +236,10 @@ int main(int argc, char** argv) {
     CHECK(is_mv(1, "swar_mv8_w8_s2", DIN, 0, YP, 97 * 2, 512, 1, GATE));
     CHECK(is_sum(2, Y0, 8 * 12416, 2, 1, GATE));
 
-    // q3s gate+up, 16 rows: 2 reads with swar3 w4_r2 (4 waves)
+    // q3s gate+up, 16 rows: the 2 sets of 8 in one dispatch with swar3 w4_r2 (4 waves, lg 1: 192 tiles x 2 groups)
     setup(1);
     swar_mm(&E, GATEUP, 0x900000000ull, Y0, 16, 0, 0);
-    CHECK(ndisp == 3 && is_mv(1, "swar3_mv8_w4_r2", GATEUP, 0, Y0, 192, 256, 0, 0) &&
-          is_mv(2, "swar3_mv8_w4_r2", GATEUP, 8, yrow(GATEUP, 8), 192, 256, 0, 0));
+    CHECK(ndisp == 2 && is_mv(1, "swar3_mv8_w4_r2", GATEUP, 0, Y0, 192 * 2, 256, 1 << 8, 0));
 
     // taller than yp's rows: split-K would not fit, the plain 8 waves
     setup(1);
@@ -405,8 +426,7 @@ int main(int argc, char** argv) {
             memcpy(E.swar_tab[1].v, b->v, 4), E.swar_tab[1].v8 = b->v8;
             ndisp = 0;
             swar_mm(&E, GATEUP, 0x900000000ull, Y0, 16, 0, 0);
-            CHECK(ndisp == 3 && is_mv(1, "swar3_mv8_w4_r2", GATEUP, 0, Y0, 192, 256, 0, 0) &&
-                  is_mv(2, "swar3_mv8_w4_r2", GATEUP, 8, yrow(GATEUP, 8), 192, 256, 0, 0));
+            CHECK(ndisp == 2 && is_mv(1, "swar3_mv8_w4_r2", GATEUP, 0, Y0, 192 * 2, 256, 1 << 8, 0));
         }
     }
 

@@ -8,7 +8,8 @@
 // rows for the rest (swar_mv<n>), each with the variant swar_tune chose for this shape and count: the fixed table's
 // (swar_base) or the fastest (split-K ones add their parts with sum_split). Every token's sums keep the order of
 // spec.h's kernel of the same waves and split, so a token's bits depend on the variant, not on how many tokens share
-// the read.
+// the read. Up to 4 sets of 8 tokens share a dispatch (issue #63.2): a tile's sets are its neighbouring groups, so
+// the L2 can serve the later ones the weights the first read.
 // gate (0 = none): a GPU word; when it is not 0 the kernels do nothing (the draft chain after it stopped).
 static const uint32_t swar_waves[5] = {4, 8, 16, 8, 8}, swar_split[5] = {1, 1, 1, 2, 4};
 
@@ -16,6 +17,9 @@ static const uint32_t swar_waves[5] = {4, 8, 16, 8, 8}, swar_split[5] = {1, 1, 1
 // where there is none). _r<R>: the waves' sums gathered R tokens at a time; _o5: at least 5 waves a SIMD.
 static const char* const swar8_names[SWAR8_NV] = {"w8", "w8_r4", "w4_r2_o5", "w8_s2", "w4_r2", "w4"};
 static const uint32_t swar8_waves[SWAR8_NV] = {8, 8, 4, 8, 4, 4}, swar8_split[SWAR8_NV] = {1, 1, 1, 2, 1, 1};
+// How many sets of 8 tokens one dispatch runs together (issue #63.2): up to 4, but w4_r2_o5 was measured best at 2
+// (10240x4096, the attention's q, k, v). A split-K variant keeps one set a dispatch (its parts share yp): 1.
+static const uint32_t swar8_sets[SWAR8_NV] = {4, 4, 2, 1, 4, 4};
 
 int swar_fixed = -1;   // (tests: >= 0 forces one variant for every shape and token count, so n tokens sum like 1;
                        //  no groups of 8 then)
@@ -106,21 +110,33 @@ static int swar_variant8(Engine* e, const Tensor* t) {
     return -1;
 }
 
+// The log2 of the sets of 8 tokens a dispatch takes, 1 to most (a power of two, at most 4): the most the variant
+// permits that fits in the sets left.
+static uint32_t swar_lg(uint32_t sets, uint32_t most) {
+    uint32_t lg = 0;
+    while (lg < 2 && (sets >> (lg + 1)) && (most >> (lg + 1))) lg++;
+    return lg;
+}
+
 // c tokens from row t0 (c = 1..4 with a variant of spec.h's, or 8 with one of swar8.h's). A split-K variant needs its
 // parts in yp: 16 rows of the tallest matrix up to SWAR_SPLIT_ROWS; else the plain 8 waves.
+// lg: 1 << lg sets of 8 tokens in this dispatch (issue #63.2; only the plain 8-token kernel, c = 8 and no split-K):
+// the kernel gets lg in acc's bits 8+ (the low byte is the accumulate flag) and t0 is the first set's token. 0: one
+// chunk.
 // go: dispatch_go only, no wait (issue #63.1: swar_groups starts the plain 8-token sets together, one wait after the
 // last). Returns the kernel that was dispatched (the sum's when split-K, else the chunk's): what dispatch_wait takes.
 static const GpuKernel* swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v, uint32_t c, uint32_t t0, uint64_t Y,
-                                   uint32_t acc, uint64_t gate, int go) {
+                                   uint32_t acc, uint64_t gate, int go, uint32_t lg) {
     uint32_t nb = t->cols / 32, S = c == 8 ? swar8_split[v] : swar_split[v];
     if (S > 1 && (t->rows > e->yp_rows || S * c > 16)) S = 1, v = c == 8 ? 0 : 1;
+    if (lg && (c != 8 || S > 1)) lg = 0;   // (only the plain 8-token kernel runs sets together; split-K shares yp)
     const GpuKernel* k = c == 8 ? (t->fmt == 8 ? e->k_swar38 : e->k_swar8)[v]
                                 : (t->fmt == 8 ? e->k_swar3 : e->k_swar)[c - 1][v];
     uint64_t y = Y + (uint64_t)t0 * t->rows * 4;
     uint64_t ka = args(e, "ppppppuuup", w, w + t->scales, e->x8 + (uint64_t)t0 * t->cols * 4,
                        e->dx8 + (uint64_t)t0 * nb * 4, e->init8 + (uint64_t)t0 * nb * 4, S > 1 ? e->yp : y,
-                       t->cols, t->rows, acc, gate);
-    uint32_t groups = t->rows / 128 * S, threads = 64 * (c == 8 ? swar8_waves[v] : swar_waves[v]);
+                       t->cols, t->rows, acc | (lg << 8), gate);
+    uint32_t groups = (t->rows / 128 * S) << lg, threads = 64 * (c == 8 ? swar8_waves[v] : swar_waves[v]);
     if (go) dispatch_go(e, k, ka, groups, threads);
     else dispatch(e, k, ka, groups, threads);
     if (S > 1) {
@@ -132,26 +148,33 @@ static const GpuKernel* swar_chunk(Engine* e, const Tensor* t, uint64_t w, int v
     return k;
 }
 
-// The n rows whose int8 form is in x8 / dx8 / init8: groups of 8 while 8 are left (when the shape has an 8-token
+// The n rows whose int8 form is in x8 / dx8 / init8: sets of 8 while 8 are left (when the shape has an 8-token
 // variant), the rest in groups of up to 4.
 static void swar_groups(Engine* e, const Tensor* t, uint64_t w, uint32_t n, uint64_t Y, uint32_t acc, uint64_t gate) {
     uint32_t t0 = 0;
     int v8 = n >= 8 ? swar_variant8(e, t) : -1;
     if (v8 >= 0) {
-        // the plain 8-token sets (no split-K) started together, one wait after the last (issue #63.1): each writes
-        // its own rows of Y and reads nothing the others write
+        // (split-K sets share yp: one set a dispatch, each with its wait; too tall for yp: the plain 8 waves, which
+        // run sets together)
         int S = swar8_split[v8];
-        if (S > 1 && (t->rows > e->yp_rows || S * 8 > 16)) S = 1;
-        if (S == 1 && n - t0 >= 8) {
+        if (S > 1 && (t->rows > e->yp_rows || S * 8 > 16)) v8 = 0, S = 1;
+        if (S == 1) {
+            // up to swar8_sets[v8] sets of 8 tokens in one dispatch (issue #63.2), all of them started together
+            // with one wait after the last (issue #63.1): each set writes its own rows of Y and reads nothing the
+            // others write
             const GpuKernel* k = NULL;
-            for (; n - t0 >= 8; t0 += 8) k = swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate, 1);
+            while (n - t0 >= 8) {
+                uint32_t lg = swar_lg((n - t0) / 8, swar8_sets[v8]);
+                k = swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate, 1, lg);
+                t0 += 8u << lg;
+            }
             dispatch_wait(e, k);
         }
-        for (; n - t0 >= 8; t0 += 8) swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate, 0);
+        for (; n - t0 >= 8; t0 += 8) swar_chunk(e, t, w, v8, 8, t0, Y, acc, gate, 0, 0);
     }
     for (; t0 < n; t0 += 4) {
         uint32_t c = n - t0 < 4 ? n - t0 : 4;
-        swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate, 0);
+        swar_chunk(e, t, w, swar_variant(e, t, c), c, t0, Y, acc, gate, 0, 0);
     }
 }
 

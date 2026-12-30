@@ -2073,7 +2073,7 @@ static void swar_tune_shape_as(Engine* e, const Tensor* shape, uint64_t w, int f
             begin(e);
             dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, n * (t.cols / 32), (uint64_t)0),
                      (n * (t.cols / 32) + 255) / 256, 256);
-            for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t, w, v, n, 0, e->pf_a, 0, 0, 0);
+            for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t, w, v, n, 0, e->pf_a, 0, 0, 0, 0);
             if (submit(e)) return;
             double dt = e->last_gpu_seconds / 3;
             float md = 0, mx = 0;
@@ -2122,10 +2122,10 @@ static void swar_tune_shape_as(Engine* e, const Tensor* shape, uint64_t w, int f
             dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, 8 * (t.cols / 32), (uint64_t)0),
                      (8 * (t.cols / 32) + 255) / 256, 256);
             if (v < 0) {
-                swar_chunk(e, &t8, w, 0, 4, 0, e->pf_a, 0, 0, 0);
-                swar_chunk(e, &t8, w, 0, 4, 4, e->pf_a, 0, 0, 0);
+                swar_chunk(e, &t8, w, 0, 4, 0, e->pf_a, 0, 0, 0, 0);
+                swar_chunk(e, &t8, w, 0, 4, 4, e->pf_a, 0, 0, 0, 0);
             } else {
-                for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t8, w, v, 8, 0, e->pf_a, 0, 0, 0);
+                for (int rep = 0; rep < 3; rep++) swar_chunk(e, &t8, w, v, 8, 0, e->pf_a, 0, 0, 0, 0);
             }
             if (submit(e)) return;
             double dt = e->last_gpu_seconds / 3;

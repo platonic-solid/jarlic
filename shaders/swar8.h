@@ -2,6 +2,10 @@
 // 1..4 tokens, the 8-token variants that won one of the 9B's shapes on the console (pc/swar_lotes_ps4.txt); swar_tune
 // picks one per shape at start-up. Every token's sums keep the order of spec.h's kernel with the same waves and split,
 // so a token's bits are the ones it gets 1 to 4 tokens at a time with that layout.
+// One dispatch runs 1 << lg sets of 8 tokens together (issue #63.2), lg in acc's bits 8+ (its low byte is the
+// accumulate flag) and the set index in GID's low lg bits: a tile's sets are its neighbouring groups, so the L2 can
+// serve the later ones the weights the first read. Each set reads and writes its own rows, so its sums are the ones
+// it gets alone (the set offsets x8, dx and init by its first token and y by its first output row, at the top).
 // Included last by chat_lab.cl, so the kernels before keep their place and bytes in kernels.bin. The study in
 // shaders/swar_lotes.cl uses the macros only (SWAR8_NO_KERNELS): it makes the same kernels itself.
 #ifndef SWAR8_H
@@ -19,7 +23,10 @@
         if (gate && *gate) return;                                                                                    \
         uint l = LID & 63, nb = cols / 32;                                                                            \
         uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                                           \
-        uint tile = GID / (SPLIT), sp_ = GID % (SPLIT);                                                               \
+        uint lg = acc >> 8, set = (GID & ((1u << lg) - 1u)) * (N);                                                    \
+        uint tile = (GID >> lg) / (SPLIT), sp_ = (GID >> lg) % (SPLIT);                                               \
+        acc &= 255u;                                                                                                  \
+        x8 += (ulong)set * cols, dx += set * nb, init += set * nb, y += (ulong)set * rows;                            \
         global const uint4v* wp = w + (ulong)tile * nb * 128 + l;                                                     \
         global const half2v* sp = sc + (ulong)tile * nb * 64 + l;                                                     \
         float accA[N], accB[N];                                                                                       \
@@ -89,7 +96,10 @@
         if (gate && *gate) return;                                                                                    \
         uint l = LID & 63, nb = cols / 32;                                                                            \
         uint wv = __builtin_amdgcn_readfirstlane(LID >> 6);                                                           \
-        uint tile = GID / (SPLIT), sp_ = GID % (SPLIT);                                                               \
+        uint lg = acc >> 8, set = (GID & ((1u << lg) - 1u)) * (N);                                                    \
+        uint tile = (GID >> lg) / (SPLIT), sp_ = (GID >> lg) % (SPLIT);                                               \
+        acc &= 255u;                                                                                                  \
+        x8 += (ulong)set * cols, dx += set * nb, init += set * nb, y += (ulong)set * rows;                            \
         global const uint* wt = w + (ulong)tile * nb * 384;                                                           \
         global const half2v* sp = sc + (ulong)tile * nb * 64 + l;                                                     \
         float accA[N], accB[N];                                                                                       \
@@ -157,6 +167,15 @@
 // _o5 (at least 5 waves a SIMD). Registers and LDS (VGPR / SGPR, bytes; waves a SIMD): mv8_w8 46/96, 32768 (4);
 // mv8_w8_r4 46/96, 16384 (4); mv8_w8_s2 like mv8_w8; mv8_w4_r2_o5 45/72, 4096 (5); swar3_mv8_w4_r2 56/96, 4096 (4).
 #ifndef SWAR8_NO_KERNELS
+// The instances below run up to 4 sets of 8 tokens in one dispatch (issue #63.2): spec.h's SWAR_MVS / SWAR3_MVS
+// take the set from GID's low lg bits, lg from acc's bits 8+ (as SWAR_MVS_R / SWAR3_MVS_R above do). A set's
+// tokens are its first token's rows of x8 / dx / init and its own rows of y.
+#undef SWAR_TILE
+#define SWAR_TILE(N, SPLIT)                                                                                        \
+    uint lg = acc >> 8, set = (GID & ((1u << lg) - 1u)) * (N);                                                    \
+    uint tile = (GID >> lg) / (SPLIT), sp_ = (GID >> lg) % (SPLIT);                                               \
+    acc &= 255u;                                                                                                  \
+    x8 += (ulong)set * cols, dx += set * nb, init += set * nb, y += (ulong)set * rows;
 SWAR_MVS(swar_mv8_w8, 8, 8, 1)
 SWAR_MVS_R(swar_mv8_w8_r4, 8, 8, 1, 4)
 SWAR_MVS(swar_mv8_w8_s2, 8, 8, 2)
