@@ -4,7 +4,7 @@ Format (Jarlic's own; differs from PMDL/PMQ5, see pc/export_chat.py):
   header, 192 bytes, same as PMDL: "<4s10I2f128sQI" = magic "PML1", n_layers, hidden, inter, n_heads, n_kv,
       head_dim, vocab, max_seq, eos (eos_token_id), eos2 (<|eot_id|>), eps, rope_theta, weights path (128),
       weights size, n_tensors
-  then 8 uint32 at 192: rope_dim, rope_kind (0 plain, 1 llama3 scaling), flags (bit 0 tied lm_head), 0,
+  then 8 uint32 at 192: rope_dim, rope_kind (0 plain, 1 llama3 scaling), flags (bit 0 untied lm_head = has_head), 0,
       rope factor (float bits), low_freq_factor (float bits), high_freq_factor (float bits),
       original_max_position_embeddings
   records (36 bytes "<QQIIQI": offset, size, rows, cols, scales, fmt) from 224, in this order:
@@ -106,7 +106,7 @@ def convert(model_dir, out_dir, max_seq):
     head = struct.pack("<4s10I2f128sQI", b"PML1", n_layers, hidden, inter, n_heads, n_kv, hd, vocab, max_seq,
                        eos, eos2, float(cfg["rms_norm_eps"]), float(cfg["rope_theta"]),
                        f"/data/{NAME}.bin".encode(), offset, len(tensors))
-    ext = struct.pack("<8I", hd, rope_kind, 1 if tied else 0, 0,
+    ext = struct.pack("<8I", hd, rope_kind, 0 if tied else 1, 0,
                       fbits(rs.get("factor", 1.0)), fbits(rs.get("low_freq_factor", 1.0)),
                       fbits(rs.get("high_freq_factor", 4.0)), int(rs.get("original_max_position_embeddings", 8192)))
     recs = b"".join(struct.pack("<QQIIQI", t["offset"], t["size"], t["rows"], t["cols"], t["scales"], t["fmt"])
