@@ -396,3 +396,8 @@ void ple_combine_rows(global const float* ctx, global const float* idn, global c
         out[base + j] = (c * r * norm_w[j] + idn[base + j]) * comb_scale;
     }
 }
+
+// The dictation's kernels (Parakeet, Nemotron: engine.c asr_encoder_parakeet / nemotron run from the model's own
+// kernels.bin; without them "speech to text" crashed the app on the console, CE-34878-0)
+#include "parakeet.cl"
+#include "nemotron.cl"

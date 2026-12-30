@@ -1434,14 +1434,15 @@ typedef struct {
     int w, h;
     const uint8_t* px;
 } Image;
-static Image logo_s, logo_l;
-// Jarlic: the loading screen's animation (assets/splash.bin: "PSPL", u16 w, h, n, ms a frame; RGBA frames): played
-// once from the first loading screen, then the logo + title as before
+static Image logo_s, logo_l, word_l;   // 64px favicon (header), jar icon 168px, "Jarlic LLM" wordmark 72px
+// Jarlic: the loading screen's animations ("PSPL", u16 w, h, n, ms a frame; RGBA frames): assets/splash.bin (the
+// initializing gif) once from the first loading screen, then assets/loading.bin (the loading gif) looped until the
+// model is ready; logo + wordmark if the files are missing
 int ui_llama;
 char ui_model[40];   // Jarlic: the model loaded, for the loading screen's credit line ("" for the Qwen apps)
 double now(void);
-static uint8_t* splash_px;
-static int sw, sh, sn, sdur;
+static uint8_t* splash_px, *loading_px;
+static int sw, sh, sn, sdur, lw, lh, ln, ldur;
 static double splash_t0;
 
 static int images_load(const char* path) {
@@ -1450,8 +1451,8 @@ static int images_load(const char* path) {
     if (!d || size < 8 || memcmp(d, "PIMG", 4)) return -1;
     uint32_t n;
     memcpy(&n, d + 4, 4);
-    Image* out[2] = {&logo_s, &logo_l};
-    for (uint32_t i = 0; i < n && i < 2; i++) {
+    Image* out[3] = {&logo_s, &logo_l, &word_l};
+    for (uint32_t i = 0; i < n && i < 3; i++) {
         uint16_t w, h;
         uint32_t off;
         memcpy(&w, d + 8 + i * 8, 2);
@@ -1517,6 +1518,16 @@ int ui_init(const char* dir) {
         if ((size_t)ssz < 12 + (size_t)sw * sh * 4 * (size_t)sn) sn = 0;
     } else
         sn = 0;
+    snprintf(path, sizeof(path), "%s/loading.bin", dir);   // the gif looped after the initializing one
+    size_t lsz = 0;
+    loading_px = read_all(path, &lsz);
+    if (loading_px && lsz > 12 && !memcmp(loading_px, "PSPL", 4)) {
+        uint16_t v[4];
+        memcpy(v, loading_px + 4, 8);
+        lw = v[0], lh = v[1], ln = v[2], ldur = v[3] ? v[3] : 100;
+        if ((size_t)lsz < 12 + (size_t)lw * lh * 4 * (size_t)ln) ln = 0;
+    } else
+        ln = 0;
     make_background();
     return 0;
 }
@@ -2606,11 +2617,17 @@ static void draw_empty(const ChatView* v) {
     circle(cx, y + logo_l.h / 2, 92, 0, C_ACCENT_HI, 26);
     draw_image(&logo_l, cx - logo_l.w / 2, y, 255);
     y += logo_l.h + 26;
-    int w1 = str_width(&font_big, "Jar"), w2 = str_width(&font_big, "lic");
-    int x = cx - (w1 + w2) / 2;
-    x = draw_str(&font_big, x, y, "Jar", 0xFFFFFF);
-    draw_str(&font_big, x, y, "lic", C_ACCENT_HI);
-    y += font_big.line + 14;
+    if (word_l.px) {   // Jarlic: the "Jarlic LLM" wordmark (docs/brand, dark); else the letters as before
+        draw_image(&word_l, cx - word_l.w / 2, y, 255);
+        y += word_l.h + 14;
+    } else {
+        int w1 = str_width(&font_big, "Jar"), w2 = str_width(&font_big, "lic");
+        int xt = cx - (w1 + w2) / 2;
+        xt = draw_str(&font_big, xt, y, "Jar", 0xFFFFFF);
+        draw_str(&font_big, xt, y, "lic", C_ACCENT_HI);
+        y += font_big.line + 14;
+    }
+    int x;
     char line_[160];
     snprintf(line_, sizeof(line_), tr(S_TAGLINE), v->model ? v->model : "");
     draw_center(&font, cx, y, line_, C_TEXT);
@@ -2765,6 +2782,10 @@ static void brand_block(int y) {
     circle(cx, y + logo_l.h / 2, 98, 0, C_ACCENT_HI, 22);
     draw_image(&logo_l, cx - logo_l.w / 2, y, 255);
     y += logo_l.h + 28;
+    if (word_l.px) {   // Jarlic: the "Jarlic LLM" wordmark of docs/brand (dark transparent PNG, logo.bin)
+        draw_image(&word_l, cx - word_l.w / 2, y, 255);
+        return;
+    }
     int w1 = str_width(&font_big, "Jar"), w2 = str_width(&font_big, "lic");
     int x = cx - (w1 + w2) / 2;
     x = draw_str(&font_big, x, y, "Jar", 0xFFFFFF);
@@ -2774,11 +2795,17 @@ static void brand_block(int y) {
 void draw_loading(float frac, const char* what) {
     plain_background();
     // Jarlic: the splash animation once (elapsed time), then the logo + title
-    if (sn > 0 && !splash_t0) splash_t0 = now();
-    int af = sn > 0 && splash_t0 ? (int)((now() - splash_t0) / (sdur / 1000.0)) : sn;
-    if (sn > 0 && af < sn) {
+    if (!splash_t0 && (sn > 0 || ln > 0)) splash_t0 = now();
+    double lel = splash_t0 ? now() - splash_t0 : 0.0;
+    int af = (int)(lel / (sdur / 1000.0));
+    if (sn > 0 && af < sn) {   // the initializing gif, once
         Image im = {sw, sh, splash_px + 12 + (size_t)af * sw * sh * 4};
         draw_image(&im, (SCREEN_W - sw) / 2, 190, 255);
+    } else if (ln > 0) {       // the loading gif, looped until the model is ready
+        int lf = (int)((lel - (double)sn * sdur / 1000.0) / (ldur / 1000.0)) % ln;
+        if (lf < 0) lf = 0;
+        Image im = {lw, lh, loading_px + 12 + (size_t)lf * lw * lh * 4};
+        draw_image(&im, (SCREEN_W - lw) / 2, 190, 255);
     } else
         brand_block(270);
     int cx = SCREEN_W / 2, y = 600, w = 560;
@@ -2834,7 +2861,7 @@ const char* ui_models_note;
 void draw_models(const char* const* names, const char* const* notes, int n, int sel) {
     draw_background();
     brand_block(150);
-    int cx = SCREEN_W / 2, y = 150 + logo_l.h + 28 + font_big.line + 30;
+    int cx = SCREEN_W / 2, y = 150 + logo_l.h + 28 + (word_l.h ? word_l.h : font_big.line) + 30;
     if (ui_models_note) {   // (the package with both models: the 27B's last start did not get to ready)
         draw_center(&font, cx, y, ui_models_note, 0xF2A65A);
         y += font.line + 12;
@@ -2863,7 +2890,7 @@ void draw_models(const char* const* names, const char* const* notes, int n, int 
 void draw_model_bad(const char* name, const char* detail) {
     draw_background();
     brand_block(180);
-    int cx = SCREEN_W / 2, y = 180 + logo_l.h + 28 + font_big.line + 56;
+    int cx = SCREEN_W / 2, y = 180 + logo_l.h + 28 + (word_l.h ? word_l.h : font_big.line) + 56;
     draw_center(&font_big, cx, y, tr(S_MODEL_BAD_TITLE), 0xF2A65A);
     y += font_big.line + 14;
     draw_center(&font, cx, y, name, 0xFFFFFF);

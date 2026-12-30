@@ -2569,6 +2569,24 @@ static void swar_tune(Engine* e) {
 
 int asr_init(Engine* e, const char* dir, int model, int prompt) {
     Asr* a = &e->asr;
+    {   // the dictation's kernels must be in kernels.bin: a model file that lacks them (a Llama / Gemma clove built
+        // before parakeet.cl and nemotron.cl were added) gets no dictation instead of a crash at the first word
+        static const char* const pk[] = {"embed_q4i", "mm_q4i", "mm_q8i", "mm_f32t", "sub_conv1", "sub_conv1_dw1",
+                                         "sub_dwconv", "layernorm_rows", "relattn", "glu_rows", "dwconv9_bn_silu",
+                                         "joint_in", "lstm_cell", "argmax_tdt"};
+        static const char* const nm[] = {"embed_q4i", "mm_q4i", "mm_q8i", "mm_f32t", "nm_sub_conv1_dw1",
+                                         "nm_sub_dwconv", "nm_attn", "nm_dwconv_ln_silu", "glu_rows"};
+        int nem = model == ASR_NEMOTRON, cnt = nem ? 9 : 14;
+        const char* const* need = nem ? nm : pk;
+        for (int j = 0; j < cnt; j++) {
+            int have = 0;
+            for (int i = 0; i < e->nk; i++) have |= !strcmp(e->k[i].name, need[j]);
+            if (!have) {
+                say("asr: no dictation kernels in this model's kernels.bin (%s missing): dictation off", need[j]);
+                return -1;
+            }
+        }
+    }
     if (asr_open(e, dir, model, prompt)) return -1;
     // memory: weights, then a scratch arena sized to what is left (143360 bytes per encoder frame)
     uint64_t next0 = e->next;

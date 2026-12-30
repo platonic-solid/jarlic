@@ -91,20 +91,50 @@ void draw_settings_page(const char* path, const char* title, const SetRow* rows,
     for (int i = 0; i < n; i++) {
         const SetRow* r = &rows[i];
         int info = r->kind == SR_INFO, fo = i == focus && !info;
-        int h = info ? 64 : r->desc ? 112 : 84;
+        // a description longer than its room wraps to two lines (the switch or the value sit on the right)
+        int droom = w - 72 - 190, dl = 0;
+        if (r->desc && !info) dl = str_width(&font_small, r->desc) > droom ? 2 : 1;
+        int h = info ? 64 : dl ? (dl == 2 ? 146 : 112) : 84;
         int cy = y + (h - 12) / 2;
         if (!info) raised(x, y, w, h - 12, 18, fo ? C_SURFACE_HI : C_SURFACE, fo);
         else fill(x + 24, y + h - 13, w - 48, 1, C_LINE);
         // the label (and its line under it), on the reading side
-        int ly = r->desc && !info ? cy - (font.line + 4 + font_small.line) / 2 : mid(&font, cy);
+        int ly = dl ? cy - (font.line + 4 + dl * (font_small.line + 2)) / 2 : mid(&font, cy);
         uint32_t lc = info ? C_TEXT_DIM : fo ? 0xFFFFFF : C_TEXT;
         int lw = str_width(&font, r->label);
         if (rtl) draw_str(&font, x + w - 36 - lw, ly, r->label, lc);
         else draw_str(&font, x + 36, ly, r->label, lc);
-        if (r->desc && !info) {
+        if (dl) {
             int dy = ly + font.line + 4;
-            if (rtl) draw_str(&font_small, x + w - 36 - str_width(&font_small, r->desc), dy, r->desc, C_TEXT_MUTED);
-            else draw_str(&font_small, x + 36, dy, r->desc, C_TEXT_MUTED);
+            char d1[320], d2[320];
+            d1[0] = d2[0] = 0;
+            if (dl == 1 || str_width(&font_small, r->desc) <= droom) {
+                snprintf(d1, sizeof(d1), "%s", r->desc);
+            } else {   // break at the last space whose prefix fits
+                const char* best = NULL;
+                for (const char* q = r->desc; *q; q++)
+                    if (*q == ' ') {
+                        size_t l = (size_t)(q - r->desc);
+                        if (l >= sizeof(d1)) break;
+                        memcpy(d1, r->desc, l);
+                        d1[l] = 0;
+                        if (str_width(&font_small, d1) <= droom) best = q;
+                        else break;
+                    }
+                if (best) {
+                    size_t l = (size_t)(best - r->desc);
+                    if (l >= sizeof(d1)) l = sizeof(d1) - 1;
+                    memcpy(d1, r->desc, l);
+                    d1[l] = 0;
+                    snprintf(d2, sizeof(d2), "%s", best + 1);
+                } else snprintf(d1, sizeof(d1), "%s", r->desc);
+            }
+            if (rtl) draw_str(&font_small, x + w - 36 - str_width(&font_small, d1), dy, d1, C_TEXT_MUTED);
+            else draw_str(&font_small, x + 36, dy, d1, C_TEXT_MUTED);
+            if (d2[0]) {
+                if (rtl) draw_str(&font_small, x + w - 36 - str_width(&font_small, d2), dy + font_small.line + 2, d2, C_TEXT_MUTED);
+                else draw_str(&font_small, x + 36, dy + font_small.line + 2, d2, C_TEXT_MUTED);
+            }
         }
         // the other side: a chevron, a switch, or the value
         int edge = rtl ? x + 36 : x + w - 36;   // the outer edge of what goes there

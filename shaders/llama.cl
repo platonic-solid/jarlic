@@ -25,3 +25,5 @@
 #include "common.h"
 #include "attn.h"
 #include "prefill.h"   // Jarlic: the prompt in batches (mm_q4i_rows, rmsnorm_rows, silu_mul_rows: engine.c prefill)
+#include "parakeet.cl"   // Jarlic: the dictation's kernels (engine.c asr_encoder_*; missing -> crash on use)
+#include "nemotron.cl"
