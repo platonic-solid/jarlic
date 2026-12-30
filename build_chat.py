@@ -69,9 +69,10 @@ if LLAMA:   # Jarlic: its own title, beside the Garlic apps; assets_llama = kern
             # (PML1, pc/convert_llama.py), tokenizer.bin (the Llama tokenizer)
     TITLE, VERSION, TITLE_ID, SUFFIX = "Jarlic Llama test", "0.1", "PSAI00010", "10"
     REMOTE = "/data/pkg/Jarlic-Llama-test.pkg"
-    if LLAMA_ARG:   # another clove: chat/assets_llama_<variant>, its own title (PSAI00011...)
+    if LLAMA_ARG:   # another clove: chat/assets_llama_<variant>, its own title
         LLAMA_ASSETS = f"assets_llama_{LLAMA_ARG}"
-        TITLE, TITLE_ID, SUFFIX = f"Jarlic Llama {LLAMA_ARG} test", "PSAI00011", "11"
+        TID, SFX = {"1b": ("PSAI00011", "11"), "8b": ("PSAI00012", "12")}.get(LLAMA_ARG, ("PSAI00012", "12"))
+        TITLE, TITLE_ID, SUFFIX = f"Jarlic Llama {LLAMA_ARG} test", TID, SFX
         REMOTE = f"/data/pkg/Jarlic-Llama-{LLAMA_ARG}-test.pkg"
 FULL = "--full" in sys.argv
 # Flexible memory declared in the program (MiB), or None for the kernel's defaults (448 MiB flexible, no extended

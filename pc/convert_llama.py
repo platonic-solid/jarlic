@@ -11,7 +11,7 @@ Format (Jarlic's own; differs from PMDL/PMQ5, see pc/export_chat.py):
       embed, final_norm, then per layer: attn_norm, mlp_norm, wqkv, wo, wgu, wdown; then lm_head if untied
   fmt: 0 f32 (norms: rows = cols = 0), 3 q4i (pc/q4.py: interleave_q4; scales = byte length of the nibble part)
 
-Run: python convert_llama.py [--model-dir DIR] [--out-dir DIR] [--name FILE] [--max-seq N] [--check]
+Run: python convert_llama.py [--model-dir DIR] [--out-dir DIR] [--name FILE] [--max-seq N] [--q3-gate-up] [--check]
 """
 import json
 import struct
@@ -23,6 +23,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from q4 import quantize_q4, interleave_q4  # noqa: E402
+from q3 import quantize_q3, interleave_q3  # noqa: E402
 from llama_ref import LazyWeights  # noqa: E402
 
 ROOT = HERE.parent
@@ -50,7 +51,7 @@ def deinterleave_q4(nib, sc, rows, cols):
     return np.ascontiguousarray(p), np.ascontiguousarray(s)
 
 
-def convert(model_dir, out_dir, max_seq, name=NAME):
+def convert(model_dir, out_dir, max_seq, name=NAME, q3_gu=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((model_dir / "config.json").read_text())
     w = LazyWeights(model_dir)
@@ -87,6 +88,11 @@ def convert(model_dir, out_dir, max_seq, name=NAME):
             nib, sc = interleave_q4(packed, d16)
             put(key, nib + sc, rows=mat.shape[0], cols=mat.shape[1], scales=len(nib), fmt=3)
 
+        def put_q3i(key, mat):   # q3i (pc/q3.py): 3.5 bits a weight, for the largest matrices (gate/up)
+            q, d16 = quantize_q3(mat if mat.dtype == np.float32 else mat.astype(np.float32))
+            wb, sb = interleave_q3(q, d16)
+            put(key, wb + sb, rows=mat.shape[0], cols=mat.shape[1], scales=len(wb), fmt=5)
+
         put_q4i("embed", w["model.embed_tokens.weight"])
         put_norm("final_norm", w["model.norm.weight"])
         for i in range(n_layers):
@@ -96,7 +102,11 @@ def convert(model_dir, out_dir, max_seq, name=NAME):
             put_q4i(f"{i}.wqkv", np.concatenate([w[p + "self_attn.q_proj.weight"], w[p + "self_attn.k_proj.weight"],
                                                  w[p + "self_attn.v_proj.weight"]]))
             put_q4i(f"{i}.wo", w[p + "self_attn.o_proj.weight"])
-            put_q4i(f"{i}.wgu", np.concatenate([w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]]))
+            wgu = np.concatenate([w[p + "mlp.gate_proj.weight"], w[p + "mlp.up_proj.weight"]])
+            if q3_gu:
+                put_q3i(f"{i}.wgu", wgu)
+            else:
+                put_q4i(f"{i}.wgu", wgu)
             put_q4i(f"{i}.wdown", w[p + "mlp.down_proj.weight"])
             print(f"layer {i + 1}/{n_layers} done, {offset / 2**20:.0f} MiB", end="\r", flush=True)
         if not tied:
@@ -128,6 +138,11 @@ def check(model_dir, out_dir, tensors, name=NAME):
         with open(bin_path, "rb") as f:
             f.seek(t["offset"])
             blob = f.read(t["size"])
+        if t["fmt"] == 5:   # q3i: words + scales, the size the layout gives
+            same = t["size"] == t["rows"] * (t["cols"] // 32) * 12 + t["rows"] * (t["cols"] // 32) * 2
+            print(f"check {key:12s} fmt 5 {t['rows']}x{t['cols']} size ok: {same}")
+            ok &= same
+            continue
         if t["fmt"] == 3:
             if key == "embed":
                 src = w["model.embed_tokens.weight"]
@@ -158,6 +173,6 @@ if __name__ == "__main__":
     if "--check" in sys.argv and (od / "model.json").exists():
         tensors = json.loads((od / "model.json").read_text())["tensors"]
     else:
-        tensors = convert(md, od, ms, nm)
+        tensors = convert(md, od, ms, nm, q3_gu="--q3-gate-up" in sys.argv)
     if "--check" in sys.argv:
         sys.exit(0 if check(md, od, tensors, nm) else 1)
