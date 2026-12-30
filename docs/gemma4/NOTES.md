@@ -177,3 +177,29 @@ architecture with E2B and 12B Unified, so the engine path serves the family.
 - Known gaps: no batched prefill (slow prompts; next: mm_q4i_rows + gelu_mul_rows/rmsnorm_rows), no state copies
   (engine_state_size 0 → system prompt re-read every new chat, API re-reads the whole prompt), no voice (no TTS
   kernels), tool schemas not sorted, no `<channel>` thinking.
+
+## Console results (first launch, base PS4 fw 13.02, "Jarlic Gemma test" PSAI00013)
+
+Log: tokenizer 262144 tokens, 514653 merges, 8791 KiB read in place (PTKG); weights load 51 s (2.6 -> 53.6 s);
+`Gemma 4: 42 layers; sliding window 512 (ring cache), full 24 at context 8192; KV sharing from layer 24 (producers
+22 sliding, 23 full); head dims 256 sliding / 512 full; PLE 256`; **language model ready; GPU memory used 4189 of
+4654 MiB**; T3 not loaded (kernel t3_sample missing) -> voice not available; Parakeet dictation loaded (393 MiB) ->
+**4582 of 4654 MiB used**, system RAM 358 MiB free; no MTP head (spec off); API on :8080.
+
+API tests (curl from asherai):
+- `/v1/models` -> `Gemma-4-E4B`, context_length 8192.
+- "What is the capital of France?" T=0 -> **"The capital of France is **Paris**."** (16+8 tokens, 0.75 s total,
+  30.3 tok/s; prompt 16 tokens 0.43 s).
+- "Explain in 3 short sentences why the sky is blue." -> coherent 3-sentence answer, 21+41 tokens 1.98 s (30.3 tok/s).
+- stream=true: deltas stream correctly ("Here is the count from 1 to 10 in words:...").
+- tools: model emitted `<|tool_call>call:get_weather{city:<|"|>Lima<|"|>}<tool_call|>`; parsed to 1 tool call,
+  finish "tool_calls", 14 tokens 0.5 s — **bug found**: API arguments came out `{"city":Lima}` (unquoted) because
+  token 52 `<|"|>` was dropped from the reply text (a special token: tok_piece 0 bytes). Fixed in api_run.inc
+  (tokens 48/49/52 of a Gemma reply become text) — e39fb3e, pkg re-uploaded; **re-verify on console pending**
+  (expect `{"city":"Lima"}` and a tool-response round trip).
+
+Numbers: decode 30.3 tok/s; prefill token-by-token ~37 tok/s (16 tokens 0.43 s, 99 tokens 2.67 s) — batched
+prefill (mm_q4i_rows + gelu_mul_rows) would cut long prompts.
+
+Next after the tools re-check: batched prefill rows, multi-turn tool-response round trip with API, chat screen
+(system prompt read each new chat: no snapshots), optional state copies (20 rings + 4 full caches).
