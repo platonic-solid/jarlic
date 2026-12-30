@@ -2333,6 +2333,58 @@ void engine_logprobs_end(Engine* e, char* line, int size) {
 // For each matrix shape of the model, time the product kernels of shaders/prefill.h for batches of 32 and of 16
 // tokens (3 runs each, the input a fixed pattern) and keep the fastest whose result matches mm_q*i_rows (sampled,
 // relative difference under 1e-4). ~1 s at start-up; one log line per shape.
+// Time the product kernels for one q4i / q3i matrix shape (rows x cols), for pf_rows tokens and for 16, and keep the
+// fastest that agrees with the first one into e->pf_mm (at most 8 shapes). 0 if the shape is not one it tunes.
+static void mm_tune_one(Engine* e, uint32_t idx, const char* names[2][5], const uint32_t rr[5]) {
+    const Tensor* t = &e->t[idx];
+    if (t->fmt == 6 || t->fmt == 8 || t->fmt == 9 || (t->fmt >= 16 && t->fmt <= 20)) return;   // (none)
+    if (e->pf_nmm >= 8) return;
+    for (int s = 0; s < e->pf_nmm; s++)
+        if (e->pf_mm[s].fmt == t->fmt && e->pf_mm[s].rows == t->rows && e->pf_mm[s].cols == t->cols) return;
+    int q3 = t->fmt == 5;
+    float* X = (float*)(uintptr_t)e->pf_h;
+    for (uint32_t k = 0; k < e->pf_rows * t->cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
+    __asm__ volatile("sfence" ::: "memory");
+    char line[400];
+    int o = snprintf(line, sizeof(line), "mm tune %ux%u %s:", t->rows, t->cols, q3 ? "q3i" : "q4i");
+    int ent = e->pf_nmm++;
+    e->pf_mm[ent].fmt = t->fmt, e->pf_mm[ent].rows = t->rows, e->pf_mm[ent].cols = t->cols;
+    for (int s = 0; s < 2; s++) {
+        uint32_t n = s ? 16 : e->pf_rows, nsamp = 0;
+        static float ref[2048];
+        volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
+        uint64_t ny = (uint64_t)n * t->rows, stride = ny / 2048 + 1;
+        double best = 1e9;
+        e->pf_mm[ent].k[s] = q3 ? e->k_mm3r : e->k_mm4r, e->pf_mm[ent].r[s] = 16;
+        o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
+        for (int v = 0; v < 5; v++) {
+            const GpuKernel* k = NULL;
+            for (int q = 0; q < e->nk; q++)
+                if (!strcmp(e->k[q].name, names[q3][v])) k = &e->k[q];
+            if (!k) continue;
+            begin(e);
+            for (int rep = 0; rep < 3; rep++) mm_with(e, k, rr[v], idx, e->pf_h, e->pf_a, n, 0);
+            if (submit(e)) return;
+            double dt = e->last_gpu_seconds / 3;
+            float md = 0, mx = 0;
+            uint32_t c = 0;
+            for (uint64_t y = 0; y < ny && c < 2048; y += stride, c++) {
+                float a = Y[y];
+                if (v == 0) ref[c] = a;
+                float d = a - ref[c] < 0 ? ref[c] - a : a - ref[c], r = ref[c] < 0 ? -ref[c] : ref[c];
+                if (!(d <= md)) md = d;   // (a NaN counts as wrong)
+                if (r > mx) mx = r;
+            }
+            if (v == 0) nsamp = c;
+            int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
+            o += snprintf(line + o, sizeof(line) - o, " %s %.2f%s", names[q3][v] + 7, dt * 1e3, ok ? "" : " WRONG");
+            if (ok && dt < best) best = dt, e->pf_mm[ent].k[s] = k, e->pf_mm[ent].r[s] = rr[v];
+        }
+        o += snprintf(line + o, sizeof(line) - o, " ms -> %s;", e->pf_mm[ent].k[s]->name + 7);
+    }
+    say("%s", line);
+}
+
 static void mm_tune(Engine* e) {
     static const char* names[2][5] = {{"mm_q4i_rows", "mm_q4i_r8", "mm_q4i_r32", "mm_q4i_w16", "mm_q4i_w32"},
                                       {"mm_q3i_rows", "mm_q3i_r8", "mm_q3i_r32", "mm_q3i_w16", "mm_q3i_w32"}};
@@ -2342,57 +2394,9 @@ static void mm_tune(Engine* e) {
     for (uint32_t i = 0; i < e->n_layers && e->pf_nmm < 8; i++) {
         uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1, m[4];
         pf_mats(e, b, (int)full, m, i);
-        for (int j = 0; j < 4 && e->pf_nmm < 8; j++) {
-            const Tensor* t = &e->t[m[j]];
-            if (t->fmt == 6 || t->fmt == 8 || t->fmt == 9 || (t->fmt >= 16 && t->fmt <= 20)) continue;   // (none)
-            int seen = 0;
-            for (int s = 0; s < e->pf_nmm; s++)
-                seen |= e->pf_mm[s].fmt == t->fmt && e->pf_mm[s].rows == t->rows && e->pf_mm[s].cols == t->cols;
-            if (seen) continue;
-            int q3 = t->fmt == 5;
-            float* X = (float*)(uintptr_t)e->pf_h;
-            for (uint32_t k = 0; k < e->pf_rows * t->cols; k++) X[k] = (float)(((k * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
-            __asm__ volatile("sfence" ::: "memory");
-            char line[400];
-            int o = snprintf(line, sizeof(line), "mm tune %ux%u %s:", t->rows, t->cols, q3 ? "q3i" : "q4i");
-            int ent = e->pf_nmm++;
-            e->pf_mm[ent].fmt = t->fmt, e->pf_mm[ent].rows = t->rows, e->pf_mm[ent].cols = t->cols;
-            for (int s = 0; s < 2; s++) {
-                uint32_t n = s ? 16 : e->pf_rows, nsamp = 0;
-                static float ref[2048];
-                volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
-                uint64_t ny = (uint64_t)n * t->rows, stride = ny / 2048 + 1;
-                double best = 1e9;
-                e->pf_mm[ent].k[s] = q3 ? e->k_mm3r : e->k_mm4r, e->pf_mm[ent].r[s] = 16;
-                o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
-                for (int v = 0; v < 5; v++) {
-                    const GpuKernel* k = NULL;
-                    for (int q = 0; q < e->nk; q++)
-                        if (!strcmp(e->k[q].name, names[q3][v])) k = &e->k[q];
-                    if (!k) continue;
-                    begin(e);
-                    for (int rep = 0; rep < 3; rep++) mm_with(e, k, rr[v], m[j], e->pf_h, e->pf_a, n, 0);
-                    if (submit(e)) return;
-                    double dt = e->last_gpu_seconds / 3;
-                    float md = 0, mx = 0;
-                    uint32_t c = 0;
-                    for (uint64_t y = 0; y < ny && c < 2048; y += stride, c++) {
-                        float a = Y[y];
-                        if (v == 0) ref[c] = a;
-                        float d = a - ref[c] < 0 ? ref[c] - a : a - ref[c], r = ref[c] < 0 ? -ref[c] : ref[c];
-                        if (!(d <= md)) md = d;   // (a NaN counts as wrong)
-                        if (r > mx) mx = r;
-                    }
-                    if (v == 0) nsamp = c;
-                    int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
-                    o += snprintf(line + o, sizeof(line) - o, " %s %.2f%s", names[q3][v] + 7, dt * 1e3, ok ? "" : " WRONG");
-                    if (ok && dt < best) best = dt, e->pf_mm[ent].k[s] = k, e->pf_mm[ent].r[s] = rr[v];
-                }
-                o += snprintf(line + o, sizeof(line) - o, " ms -> %s;", e->pf_mm[ent].k[s]->name + 7);
-            }
-            say("%s", line);
-        }
+        for (int j = 0; j < 4 && e->pf_nmm < 8; j++) mm_tune_one(e, m[j], names, rr);
     }
+    if (e->gemma4) mm_tune_one(e, 3, names, rr);   // (the PLE projection: 10752 x 2560, not among the layer matrices)
 }
 
 // For each q4s matrix shape (and the extra shapes spec_load adds) and 1..4 tokens, the SWAR variant (4 / 8 / 16 waves

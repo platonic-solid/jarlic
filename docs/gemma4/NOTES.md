@@ -218,3 +218,18 @@ as token by token (capital, the sky paragraph verbatim, the weather tool round t
 
 Note: `mm_tune` tunes q/o/gate/down only (the PLE projection 10752x2560 uses mm_q4i_rows r16; a few tens of ms on
 long prompts).
+
+## Wrap-up notes (this session)
+
+- **PLE projection in mm_tune** (mm_tune_one refactor): the 10752 x 2560 ple_model_proj is tuned too (the log now has
+  seven `mm tune` lines).
+- **State snapshots — not possible as things stand**: the whole Gemma 4 state is 4 full caches (4 x 33.5 MiB = 134 MiB
+  at 8K) + 20 sliding rings (20 x 1.18 MiB = 23.6 MiB) = ~158 MiB; after the model + Parakeet only ~61 MiB of the
+  4654 MiB block are free. cost without them is small now: chat re-reads the 38-token system prompt each new chat
+  (0.46 s -> ~0.25 s batched); API re-reads its prompt each request at ~89 tok/s.
+- **E2B is not a drop-in clove**: its text config has num_key_value_heads 1 (8 q heads per kv head); the attention
+  kernels (attn.h GQ_MAX 4, g4s G4S_GQ 4) take 4. E4B (2 kv heads) is the shape they fit. E2B would need a 8:1 GQA
+  variant (and it is a different vocab-less? no, same 262K tokenizer/PLE 256: converter would otherwise work).
+- GUI pass: Settings > Performance (model + prompt batches / TurboQuant / 8-token SWAR switches), loading screen
+  credit line shows "Jarlic · Gemma-4-E4B · Parakeet · PS4 GPU". pkg rebuilt and uploaded (PSAI00013).
+

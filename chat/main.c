@@ -578,6 +578,8 @@ static void loading(void* user, float frac, const char* what) {
     if (frac < 1.0f && t - last < 0.05) return;
     last = t;
     ui_llama = eng.llama;   // Jarlic: the credits line (set again here: the first loading runs inside engine_init)
+    if (eng.llama || eng.gemma4) snprintf(ui_model, sizeof(ui_model), "%s", MODEL_NAME);   // (Gemma-4-E4B, Llama-3.2-3B)
+    else ui_model[0] = 0;
     draw_loading(frac, user ? (const char*)user : what);
     present();
 }
@@ -3179,6 +3181,8 @@ int main(void) {
     if (engine_init(&eng, eng_assets, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
     tok.num3 = eng.llama ? 1 : 0;   // Jarlic: the Llama tokenizer's digit rule (up to 3 digits a pre-token)
     ui_llama = eng.llama;   // Jarlic: the loading screen's credits and brand
+    if (eng.llama || eng.gemma4) snprintf(ui_model, sizeof(ui_model), "%s", MODEL_NAME);
+    else ui_model[0] = 0;
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
         "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)((eng.mem_size + eng.mem_msad) >> 20),
         eng.tq ? "TurboQuant 4-bit" : eng.gemma4 ? "fp16 (sliding rings + full)" : eng.llama ? "fp16 k + v"

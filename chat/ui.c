@@ -1438,6 +1438,7 @@ static Image logo_s, logo_l;
 // Jarlic: the loading screen's animation (assets/splash.bin: "PSPL", u16 w, h, n, ms a frame; RGBA frames): played
 // once from the first loading screen, then the logo + title as before
 int ui_llama;
+char ui_model[40];   // Jarlic: the model loaded, for the loading screen's credit line ("" for the Qwen apps)
 double now(void);
 static uint8_t* splash_px;
 static int sw, sh, sn, sdur;
@@ -2796,8 +2797,11 @@ void draw_loading(float frac, const char* what) {
 #ifdef GARLIC_27B   // (no voice: no Chatterbox)
     draw_center(&font_small, cx, ccy, "Ternary Bonsai  ·  Qwen3.5  ·  Parakeet  ·  Nemotron", C_TEXT_MUTED);
 #else
-    if (ui_llama) draw_center(&font_small, cx, ccy, "Jarlic  ·  Llama 3.2  ·  PS4 GPU", C_TEXT_MUTED);
-    else draw_center(&font_small, cx, ccy, "Qwen3.5  ·  Parakeet  ·  Nemotron  ·  Chatterbox", C_TEXT_MUTED);
+    if (ui_model[0]) {   // Jarlic: a Llama or Gemma model: its own name in the credit line
+        char credit[96];
+        snprintf(credit, sizeof(credit), "Jarlic  ·  %s  ·  Parakeet  ·  PS4 GPU", ui_model);
+        draw_center(&font_small, cx, ccy, credit, C_TEXT_MUTED);
+    } else draw_center(&font_small, cx, ccy, "Qwen3.5  ·  Parakeet  ·  Nemotron  ·  Chatterbox", C_TEXT_MUTED);
 #endif
 }
 

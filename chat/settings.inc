@@ -94,6 +94,22 @@ static void settings_save(void) {
     write_file(SETTINGS_FILE, s, (size_t)n);
 }
 
+// ---- Jarlic: engine switches kept as files in /data (the engine reads them when it starts) ---------------------
+// garlic_pf.txt = 0: the prompt token by token; garlic_tq.txt = 0: no TurboQuant cache; garlic_lotes.txt = 0: SWAR
+// products of 4 tokens instead of 8. Without the file each is on.
+static int toggle_on(const char* path) {
+    size_t sz = 0;
+    char* f = (char*)read_all(path, &sz);
+    int on = !(f && sz && f[0] == '0');
+    free(f);
+    return on;
+}
+
+static void toggle_flip(const char* path, int was_on) {
+    if (was_on) write_file(path, "0", 1);
+    else unlink(path);
+}
+
 // The choices of the last session as they were kept, read first of all: main.c needs the extra memory's before it
 // asks for the second block (settings_load does the rest, once the console's language is known)
 static void settings_read(void) {
@@ -465,6 +481,31 @@ static void theme_menu(void) {
     say("settings: theme %s", THEMES[set_theme].id);
 }
 
+static void perf_page(void) {
+    int focus = 0;
+    while (!set_exit) {
+        static char mv[96];
+        snprintf(mv, sizeof(mv), "%s · %d", MODEL_SHOWN, (int)eng.max_seq);
+        SetRow rows[] = {
+            {tr(S_PERF_MODEL), NULL, mv, SR_INFO, 0},
+            {tr(S_PERF_PF), tr(S_PERF_PF_DESC), NULL, SR_SWITCH, 0},
+            {tr(S_PERF_TQ), tr(S_PERF_TQ_DESC), NULL, SR_SWITCH, 0},
+            {tr(S_PERF_LOTES), tr(S_PERF_LOTES_DESC), NULL, SR_SWITCH, 0},
+        };
+        rows[1].on = toggle_on("/data/garlic_pf.txt");
+        rows[2].on = toggle_on("/data/garlic_tq.txt");
+        rows[3].on = toggle_on("/data/garlic_lotes.txt");
+        int k = page_run(tr(S_SETTINGS), tr(S_OPT_PERF), rows, 4, &focus, NULL);
+        if (k < 0) return;
+        if (k >= 1) {
+            const char* path = k == 1 ? "/data/garlic_pf.txt" : k == 2 ? "/data/garlic_tq.txt" : "/data/garlic_lotes.txt";
+            toggle_flip(path, rows[k].on);
+            say("settings: %s %s from the next start", path, rows[k].on ? "off (0)" : "on");
+            toast(S_NEO_NEXT_START);
+        }
+    }
+}
+
 static void app_page(void) {
     int focus = 0;
     while (!set_exit) {
@@ -754,10 +795,11 @@ static void settings_run(void) {
         rows[n++] = (SetRow){tr(S_OPT_APP), tr(S_OPT_APP_DESC), NULL, SR_PAGE, 0};
         rows[n++] = (SetRow){tr(S_OPT_CHAT), tr(S_OPT_CHAT_DESC), NULL, SR_PAGE, 0};
         rows[n++] = (SetRow){tr(S_OPT_API), tr(S_OPT_API_DESC), NULL, SR_PAGE, 0};
+        rows[n++] = (SetRow){tr(S_OPT_PERF), tr(S_OPT_PERF_DESC), NULL, SR_PAGE, 0};   // Jarlic: model + engine switches
         rows[n++] = (SetRow){tr(S_OPT_REPORT), tr(S_OPT_REPORT_DESC), NULL, SR_PAGE, 0};
         rows[n++] = (SetRow){tr(S_OPT_HELP), tr(S_OPT_HELP_DESC), NULL, SR_PAGE, 0};
-        // (with the model's row, seven rows with their lines under them would reach the buttons' hints at the bottom)
-        rows[n++] = (SetRow){tr(S_QUIT_ROW), dual ? NULL : tr(S_QUIT_ROW_DESC), NULL, SR_ACTION, 0};
+        // (seven rows with their lines under them would reach the buttons' hints at the bottom: Quit has none)
+        rows[n++] = (SetRow){tr(S_QUIT_ROW), NULL, NULL, SR_ACTION, 0};
         int k = page_run(NULL, tr(S_SETTINGS), rows, n, &focus, NULL);
         if (k < 0) break;
         if (dual) k--;   // (the model's row came first: -1)
@@ -765,8 +807,9 @@ static void settings_run(void) {
         else if (k == 0) app_page();
         else if (k == 1) chat_page();
         else if (k == 2) api_page();
-        else if (k == 3) report_page();
-        else if (k == 4) help_page();
+        else if (k == 3) perf_page();
+        else if (k == 4) report_page();
+        else if (k == 5) help_page();
         else app_quit();   // (does not return)
     }
     set_exit = 0;

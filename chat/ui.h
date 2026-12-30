@@ -51,6 +51,9 @@ typedef enum {
     S_DUAL_27B_UNFINISHED,
     S_NEO_ROW, S_NEO_ROW_DESC, S_NEO_NEXT_START,
     S_EXT_ROW, S_EXT_ROW_DESC, S_QUIT_ROW, S_QUIT_ROW_DESC,
+    // Jarlic: Performance page (engine options kept in the garlic_*.txt files) and the model loaded
+    S_OPT_PERF, S_OPT_PERF_DESC, S_PERF_MODEL, S_PERF_PF, S_PERF_PF_DESC, S_PERF_TQ, S_PERF_TQ_DESC, S_PERF_LOTES,
+    S_PERF_LOTES_DESC,
     N_STRINGS
 } StrId;
 const char* tr(StrId id);
@@ -127,6 +130,7 @@ void msgs_drop_old(int keep);
 extern int ui_alloc_fail_every;   // (tests: every Nth allocation of the text fails)
 void draw_loading(float frac, const char* what);
 extern int ui_llama;   // Jarlic: 1 when a Llama model runs (the loading screen's credits)
+extern char ui_model[40];   // Jarlic: the model loaded ("Gemma-4-E4B", "Llama-3.2-3B"; "" for the Qwen apps)
 void draw_error(const char* what);
 extern int ui_error_other;   // (main.c show_error, the package with both models) its footer: Cross opens the other one
 // The models folder (main.c): the list of models to start (names[0] is the built-in one), a smaller line under each
