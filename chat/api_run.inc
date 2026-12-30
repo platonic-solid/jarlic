@@ -546,10 +546,27 @@ static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think
             if (content.p) n = encode_into(api_ids, n, cap, content.p);
         } else {
             n = api_l3_header(api_ids, n, cap, assistant ? "assistant" : "user");
-            if (!assistant && tools_pending && tb.p) n = encode_into(api_ids, n, cap, tb.p);
+            Sb txt;   // the tools' preamble and the message's text as one (BPE merges across the seam: "}\n\n")
+            int use_tmp = 0;
+            if (!assistant && tools_pending && tb.p) {
+                sb_init(&txt);
+                sb_add(&txt, tb.p, tb.n);
+                if (n_calls) sb_add(&txt, calls.p, calls.n);
+                else if (content.p) sb_add(&txt, content.p, content.n);
+                use_tmp = 1;
+                if (txt.oom) {
+                    sb_free(&txt);
+                    sb_free(&content);
+                    sb_free(&calls);
+                    sb_free(&tb);
+                    return -4;
+                }
+            }
             if (!assistant) tools_pending = 0;
-            if (n_calls) n = encode_into(api_ids, n, cap, calls.p);
+            if (use_tmp) n = encode_into(api_ids, n, cap, txt.p);
+            else if (n_calls) n = encode_into(api_ids, n, cap, calls.p);
             else if (content.p) n = encode_into(api_ids, n, cap, content.p);
+            if (use_tmp) sb_free(&txt);
         }
         if (n < cap) api_ids[n++] = L3_EOT;
         *tool_turn = api_role_is(role, "tool") ? 1 : 0;
