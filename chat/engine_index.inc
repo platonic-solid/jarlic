@@ -6,7 +6,8 @@ static int load_index(Engine* e, const char* dir) {
     size_t size;
     snprintf(path, sizeof(path), "%s/model.idx", dir);
     uint8_t* d = read_file(path, &size);
-    if (!d || size < 192 || (memcmp(d, "PMDL", 4) && memcmp(d, "PMQ5", 4) && memcmp(d, "PMT5", 4))) {
+    if (!d || size < 192 || (memcmp(d, "PMDL", 4) && memcmp(d, "PMQ5", 4) && memcmp(d, "PMT5", 4) &&
+                            memcmp(d, "PML1", 4))) {
         free(d);
         fail(e, "cannot read %s", path);
         return -1;
@@ -14,8 +15,9 @@ static int load_index(Engine* e, const char* dir) {
     e->idx_bytes = (uint32_t)size, e->idx_hash = 0xcbf29ce484222325ull;   // (FNV-1a of the file: engine_conv.inc)
     for (size_t i = 0; i < size; i++) e->idx_hash = (e->idx_hash ^ d[i]) * 0x100000001b3ull;
     e->t27 = !memcmp(d, "PMT5", 4);   // (Ternary Bonsai 2.5 27B: a Qwen3.5 shape, engine_t27.inc)
+    e->llama = !memcmp(d, "PML1", 4);   // (Jarlic: Llama, pc/convert_llama.py)
     e->qwen35 = !memcmp(d, "PMQ5", 4) || e->t27;
-    if (size < (e->t27 ? 256u : e->qwen35 ? 224u : 192u)) {   // (the header's part after the first 192 bytes)
+    if (size < (e->t27 ? 256u : (e->qwen35 || e->llama) ? 224u : 192u)) {   // (the header's part after the first 192 bytes)
         free(d);
         fail(e, "model.idx: cut short (%u bytes)", (unsigned)size);
         return -1;
@@ -92,6 +94,17 @@ static int load_index(Engine* e, const char* dir) {
         e->cpu_embed = (x[7] >> 1) & 1;
         vocab_map = (x[7] >> 2) & 1;   // lm_head trimmed, an "ids" record (row -> token id) after it
         rec0 = 224;
+    } else if (e->llama) {   // "<8I" after the header (pc/convert_llama.py): rope_dim, rope_kind (1 llama3), flags
+        // (1 untied head), 0, factor, low_freq_factor, high_freq_factor, original_max_position_embeddings
+        uint32_t x[8];
+        memcpy(x, d + 192, 32);
+        e->rope_dim = x[0], e->rope_kind = x[1], e->has_head = x[2] & 1;
+        memcpy(&e->rope_factor, x + 4, 4);
+        memcpy(&e->rope_lo, x + 5, 4);
+        memcpy(&e->rope_hi, x + 6, 4);
+        e->rope_orig = x[7];
+        e->full_mask = e->n_layers >= 64 ? ~0ull : (1ull << e->n_layers) - 1;
+        rec0 = 224;
     } else {
         e->rope_dim = e->head_dim;
         e->full_mask = 0xFFFFFFFFu;
@@ -112,9 +125,9 @@ static int load_index(Engine* e, const char* dir) {
         return -1;
     }
     uint32_t b = 2;
-    for (uint32_t i = 0; i < e->n_layers; i++) {   // full attention 8 tensors per layer, DeltaNet 10
+    for (uint32_t i = 0; i < e->n_layers; i++) {   // full attention 8 tensors per layer, DeltaNet 10, Llama 6
         e->layer_base[i] = b;
-        b += (e->full_mask >> i & 1) ? 8 : e->gdn_n;
+        b += e->llama ? 6 : (e->full_mask >> i & 1) ? 8 : e->gdn_n;
     }
     // (after the layers: lm_head and the ids; in a 27B index lm_head, then 5 records, 8 with lm_head's slot)
     if ((uint64_t)b + (e->t27 ? (e->packs ? 9u : 6u) : e->has_head + vocab_map) > e->n_tensors) {

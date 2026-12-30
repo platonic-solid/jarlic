@@ -162,6 +162,11 @@ typedef struct {
     float eps, rope_theta;
     // Qwen3.5 (model.idx "PMQ5"): Gated DeltaNet shape, partial RoPE, which layers are full attention
     int qwen35, neo, neo_hw;   // (neo.h: neo_hw, the system opened the program in Neo mode; neo, the engine works so)
+    // Jarlic: Llama models, model.idx "PML1" (pc/convert_llama.py): every layer full attention with 6 tensors
+    // (attn_norm, mlp_norm, wqkv, wo, wgu, wdown: no q_norm / k_norm), llama3 RoPE scaling when rope_kind is 1
+    int llama;
+    uint32_t rope_kind, rope_orig;
+    float rope_factor, rope_lo, rope_hi;
     uint32_t pf_rows;
     uint32_t n_kh, n_vh, dk, dv, rope_dim, im_start, im_end;
     uint64_t full_mask;     // bit i: layer i is full attention (64 bits: the 27B has 64 layers)

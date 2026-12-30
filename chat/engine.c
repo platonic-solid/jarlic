@@ -422,6 +422,22 @@ static int load_kernels(Engine* e, const char* dir) {
     0x3e83c781u, 0x3f054a70u, 0x3f4bf7e8u, 0x3f8c2ae2u, 0x3fb722a6u, 0x3feaaee6u, 0x401886ceu, 0x00000000u, \
     0x76452f77u, 0x1d5aee0du, 0xda3d646du, 0x05d4b13du, 0x9642207cu, 0x5d203182u, 0x0d2a2a6du, 0xb4a5b633u
 
+// 1 / theta^(2i / rope_dim); with llama3 scaling when the model has it (Jarlic PML1, pc/llama_ref.py): wavelengths
+// over orig / low_freq_factor divided by factor, under orig / high_freq_factor unchanged, between the two a smooth mix.
+static double rope_inv_freq(const Engine* e, uint32_t i) {
+    double inv = pow((double)e->rope_theta, -2.0 * i / e->rope_dim);
+    if (e->llama && e->rope_kind == 1) {
+        double wavelen = 6.283185307179586 / inv;
+        double low = (double)e->rope_orig / e->rope_lo, high = (double)e->rope_orig / e->rope_hi;
+        if (wavelen > low) inv /= e->rope_factor;
+        else if (wavelen >= high) {
+            double sm = ((double)e->rope_orig / wavelen - e->rope_lo) / (e->rope_hi - e->rope_lo);
+            inv = (1.0 - sm) * inv / e->rope_factor + sm * inv;
+        }
+    }
+    return inv;
+}
+
 int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
     memset(e, 0, sizeof(*e));
     e->tsc_freq = sceKernelGetTscFrequency();
@@ -509,7 +525,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
         float* rope = (float*)(uintptr_t)e->rope;
         for (uint32_t p = 0; rope && p < e->max_seq; p++)
             for (uint32_t i = 0; i < half; i++) {
-                double ang = p * pow((double)e->rope_theta, -2.0 * i / e->rope_dim);
+                double ang = p * rope_inv_freq(e, i);
                 rope[(uint64_t)p * e->rope_dim + i] = (float)cos(ang);
                 rope[(uint64_t)p * e->rope_dim + half + i] = (float)sin(ang);
             }
@@ -1063,9 +1079,11 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
     for (uint32_t i = 0; i < e->n_layers; i++) {
         // full attention: attn_norm, mlp_norm, q_norm, k_norm, wqkv, wo, wgu, wdown
         // Gated DeltaNet:  attn_norm, mlp_norm, w_in, conv, A, dt_bias, gnorm, wout, wgu, wdown
+        // Llama (PML1):    attn_norm, mlp_norm, wqkv, wo, wgu, wdown
         uint32_t b = e->layer_base[i];
         int full = e->full_mask >> i & 1;
-        uint32_t mlp = b + (full ? 6 : 8);
+        uint32_t wqkv_i = b + (e->llama ? 2 : 4), wo_i = b + (e->llama ? 3 : 5);
+        uint32_t mlp = e->llama ? b + 4 : b + (full ? 6 : 8);
         uint64_t kc = e->kc[i], vc = e->vc[i];
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", e->x, W(e, b), e->xn, e->hidden, (double)e->eps), 1, 256);
         if (!full) {
@@ -1083,7 +1101,7 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
             (void)vd;
             goto mlp_block;
         }
-        matvec(e, b + 4, e->xn, e->qkv);
+        matvec(e, wqkv_i, e->xn, e->qkv);
         // attention in blocks of 64 positions (one group per block and kv head), then merge the blocks
         uint32_t blocks = pos / ATT_BLOCK + 1;
         double sc = 1.0 / sqrt((double)e->head_dim);
@@ -1110,7 +1128,7 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
             dispatch(e, e->k_qk,
                      e->qwen35 ? args(e, "ppppppuuufp", e->qkv, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, pos,
                                       e->n_heads, e->n_kv, (double)e->eps, e->kv_split)
-                               : args(e, "ppppppuuuf", e->qkv, W(e, b + 2), W(e, b + 3), e->rope, kc, vc, pos,
+                               : args(e, "ppppppuuuf", e->qkv, e->llama ? 0 : W(e, b + 2), e->llama ? 0 : W(e, b + 3), e->rope, kc, vc, pos,
                                       e->n_heads, e->n_kv, (double)e->eps),
                      e->n_heads + 2 * e->n_kv, 64);
             // a context of one block is finished by attn_part itself
@@ -1129,7 +1147,7 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
             uint64_t gate = e->qkv + (uint64_t)(e->n_heads + 2 * e->n_kv) * e->head_dim * 4;
             dispatch(e, e->k_sig, args(e, "ppu", e->attn, gate, n), (n + 255) / 256, 256);
         }
-        matvec(e, b + 5, e->attn, e->o);
+        matvec(e, wo_i, e->attn, e->o);
     mlp_block:
         dispatch(e, e->k_add, args(e, "ppu", e->x, e->o, e->hidden), e->hidden / 256, 256);
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", e->x, W(e, b + 1), e->xn, e->hidden, (double)e->eps), 1, 256);
