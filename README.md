@@ -1,3 +1,7 @@
+> **Jarlic** — this repository is a modified fork of Garlic LLM (GPLv3): a Llama-family model path
+> added to Garlic's PS4 engine. See [`NOTICE`](NOTICE) and [`docs/jarlic/README.md`](docs/jarlic/README.md).
+> The original Garlic LLM README follows below.
+
 <p align="center"><img src="docs/logo.svg" width="112" alt="Garlic LLM logo: a garlic bulb on a blue square"></p>
 
 # Garlic LLM

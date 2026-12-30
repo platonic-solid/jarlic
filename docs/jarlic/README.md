@@ -1,0 +1,100 @@
+<p align="center">
+  <img src="jarlic-logo.png" alt="Jarlic logo: a jar of garlic cloves on a blue square" width="180" />
+</p>
+
+<h1 align="center">Jarlic</h1>
+
+<p align="center">
+  <strong>A fork of Garlic LLM that adds a Llama-family model path to the PS4 engine.</strong>
+</p>
+
+<p align="center">
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-0C4ED6?style=flat-square&labelColor=101726" alt="License: GPLv3" /></a>
+  <img src="https://img.shields.io/badge/Platform-PS4%20%2F%20PS4%20Pro-0C4ED6?style=flat-square&labelColor=101726" alt="Platform: PS4 / PS4 Pro" />
+  <img src="https://img.shields.io/badge/API-OpenAI--Compatible%20%3A8080-0C4ED6?style=flat-square&labelColor=101726" alt="OpenAI-Compatible API on port 8080" />
+  <img src="https://img.shields.io/badge/Upstream-Garlic%20LLM-DFD4BA?style=flat-square&labelColor=101726" alt="Upstream: Garlic LLM" />
+</p>
+
+<p align="center"><img src="jarlic.gif" alt="Jarlic animation" width="260" /></p>
+
+---
+
+**Jarlic** is a modified fork of [Garlic LLM](https://github.com/leonardo-alegria/garlic-llm) (GPLv3).
+Garlic LLM runs Qwen3.5-9B (and Ternary Bonsai 2.5 27B) on the PS4's GPU. Jarlic adds a path for
+**Llama-family models** (first target: Llama 3.2 3B) on the same GPU substrate, so a non-Qwen
+architecture can be converted, loaded and run on the console.
+
+> **Upstream credit.** All of the hard PS4 bare-metal engineering — direct-memory ("Garlic")
+> allocation, hand-written PM4 command buffers, the OpenCL C → GCN shader pipeline, the tokenizer/UI,
+> voice, Python runner and the OpenAI-compatible API — is Garlic LLM by Leonardo Alegria (GPLv3).
+> Jarlic keeps that engine intact and adds a model path beside it. See [`NOTICE`](../../NOTICE) and
+> the original [`README.md`](../../README.md).
+
+## Status (2026-12-30)
+
+| Piece | State |
+|---|---|
+| Unmodified garlic-llm build on Linux (Dell build host) | works — recipe in [`llama_port/README.md`](../../llama_port/README.md) |
+| `pc/llama_ref.py` — NumPy yardstick (llama3 RoPE scaling, GQA, tied head, q4) | works: greedy *"The capital of Peru is"* → `' Lima. Lima is the largest city in Peru and the third'` |
+| `pc/convert_llama.py` — HF safetensors → q4i + **PML1** index | works: Llama 3.2 3B → `1724 MiB`, 170 tensors; `--check` bit-compares every record with `quantize_q4` |
+| `shaders/llama.cl` + `pc/export_kernels_llama.py` | compiles: 18 kernels (`head_dim 128`, `rope 128`, `MAX_SEQ 4096`, `ATTN_NO_QK_NORM`) |
+| Engine: `PML1` index, llama3 RoPE table, 6-tensor layers in `step()` | in the tree, builds clean; **console run pending** |
+| `build_chat.py --llama` → "Jarlic Llama test" (`PSAI00010`) | builds; staged on the console (`/data/pkg/Jarlic-Llama-test.pkg`, weights `/data/llama-3.2-3b-q4i.bin`) |
+| Llama tokenizer pre-tokenizer / chat template / tool calls | **not yet** (the API template is Qwen3.5's, baked in C) |
+
+`perf-9b` branch: 9B speed ideas from upstream issues #62/#63 (captured in `docs/upstream-issues/`).
+
+## How the Llama path differs from Qwen3.5
+
+| Layer | |
+|---|---|
+| GPU substrate, allocator, PM4 dispatch | reused from Garlic LLM unchanged |
+| Kernels | `shaders/llama.cl`: `common.h` + `attn.h` compiled for Llama's shape (`ATTN_NO_QK_NORM`), no Gated DeltaNet, no output gate, no MTP |
+| Model index | new binary **`PML1`** (`pc/convert_llama.py`): same 192-byte header as `PMDL`, then 8 uint32 (rope_dim, rope_kind, flags, factor, low, high, orig_max), then 36-byte records: `embed, final_norm`, then per layer `attn_norm, mlp_norm, wqkv, wo, wgu, wdown` (+ `lm_head` if untied) |
+| RoPE | llama3 frequency scaling computed in `chat/engine.c` (`rope_inv_freq`) into the same cos/sin table |
+| Weights | q4i (`pc/q4.py`: tiles of 64 rows, fp16 scales / 32) for all matrices; f32 norms |
+| KV cache | fp16, `[n_kv][head_dim][max_seq]` for k and `[max_seq][n_kv][head_dim]` for v (the legacy layout) |
+
+## Supported models
+
+| Model | Path | State |
+|---|---|---|
+| Qwen3.5-9B, Ternary Bonsai 2.5 27B | upstream (`PMQ5` / `PMT5`) | works, untouched |
+| **Llama 3.2 3B** (28 layers, hidden 3072, 24/8 heads, head_dim 128, vocab 128256, tied) | `PML1` | converter + ref + kernels + engine index done; on-console test pending |
+| Llama 3.1 8B | `PML1` | planned: needs q3 gate/up (~4.05 GB) + quantized KV cache to fit ≈4.5 GiB GPU memory |
+| 1B / 4B / other shapes | `PML1` | planned: needs its own `shaders/llama.cl` defines (head_dim, MAX_SEQ) and index |
+
+## Layout of Jarlic's additions
+
+```text
+docs/jarlic/            this page, logo, icons, animation
+docs/upstream-issues/   captured upstream issues #62, #63 (9B speed ideas)
+reference/upstream-forks/maple/   Fanom2813's Maple engine, reference only (GPLv3)
+llama_port/             plan notes + the first sketches (model_config.h, llama_forward.c, convert_llama_to_garlic.py)
+pc/llama_ref.py         NumPy reference for Llama (the GPU yardstick)
+pc/convert_llama.py     HF Llama -> q4i weights + PML1 index (+ --check)
+pc/export_kernels_llama.py   shaders/llama.cl -> chat/assets_llama/kernels.bin
+shaders/llama.cl        Llama kernel set
+chat/assets_llama/      model.idx, kernels.bin, tokenizer.bin for build_chat.py --llama
+chat/engine_index.inc, chat/engine.c, chat/engine.h   PML1 parsing, llama3 RoPE, llama layer layout
+build_chat.py           --llama variant ("Jarlic Llama test", PSAI00010)
+```
+
+## Build
+
+See [`llama_port/README.md`](../../llama_port/README.md) for the exact Linux recipe (OpenOrbis v0.5.4
+release tarball, Zig 0.14.1, `third_party/sdefl` + `qrcodegen`, OpenSSL 1.1 on `LD_LIBRARY_PATH` for
+`PkgTool.Core`). Then:
+
+```bash
+python pc/convert_llama.py --check              # models/Llama-3.2-3B -> models/llama-3.2-3b/ (q4i + PML1)
+python pc/export_kernels_llama.py                # shaders/llama.cl -> chat/assets_llama/kernels.bin
+python build_chat.py --llama                     # build/chat/IV0000-PSAI00010_00-PS4LOCALAICHAT10.pkg
+```
+
+Weights for the console go to `/data/llama-3.2-3b-q4i.bin` (the path the PML1 index names).
+
+## Licence
+
+GPLv3 — see [`LICENSE`](../../LICENSE). Jarlic is a modified version of Garlic LLM 1.23; the original
+copyright notices and credits are kept (see [`CREDITS.md`](../../CREDITS.md)).
