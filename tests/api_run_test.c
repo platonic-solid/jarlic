@@ -39,6 +39,7 @@
 typedef struct {
     int qwen35, ctx_limit;
     uint32_t eos, eos2;
+    int llama;                    // (Jarlic: the Llama 3.x prompt and stops; 0: Qwen3.5)
     char error[160];
     struct {
         uint64_t ws_begin, ws_end;   // the dictation's work memory (0, 0: none, so the API keeps no state)
