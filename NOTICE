@@ -1,0 +1,13 @@
+Jarlic
+======
+
+Jarlic is a modified version of Garlic LLM 1.23 (https://github.com/leonardo-alegria/garlic-llm,
+upstream commit 6b7dee7), by Leonardo Alegria, licensed under the GNU General Public License
+v3.0 (see LICENSE in this repository).
+
+Modifications made by the Jarlic authors began on 2026-12-30 and are recorded in this
+repository's git history (branch `llama-port` and later). The original copyright notices,
+CREDITS.md and licence files are kept unmodified.
+
+"Garlic LLM" is the name of the original project; this fork is called "Jarlic" to avoid
+confusion with it.
