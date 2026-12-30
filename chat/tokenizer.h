@@ -16,6 +16,7 @@ typedef struct {
     const uint8_t* merges;       // [n_merges] 12 bytes each: a, b, the token they make; lower ranks merge first
     uint32_t* slot;              // merge hash: rank + 1 of the merge there, 0 = empty
     uint32_t mask;
+    int num3;                    // Jarlic: Llama 3's pre-tokenizer rule \p{N}{1,3} (digits in runs of up to 3) instead of Qwen's \p{N}
 } Tokenizer;
 
 // raw bytes, length and special flag of token i (i < n_vocab)

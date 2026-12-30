@@ -94,7 +94,7 @@ static int is_letter(uint32_t c) {
 }
 
 // Length in bytes of the pre-token starting at byte i.
-static int pretoken(const uint8_t* s, int n, int i) {
+static int pretoken(const Tokenizer* t, const uint8_t* s, int n, int i) {
     int l0, l1;
     uint32_t c = next_cp(s, n, i, &l0);
 
@@ -126,8 +126,17 @@ static int pretoken(const uint8_t* s, int n, int i) {
         }
         if (k > j) return k - i;
     }
-    // 3. \p{N}
-    if (is_num(c)) return l0;
+    // 3. \p{N} (Qwen: one digit) or, for Llama 3, \p{N}{1,3} (a run of up to three digits)
+    if (is_num(c)) {
+        if (!t->num3) return l0;
+        int k3 = i + l0, cnt = 1;
+        while (cnt < 3 && k3 < n) {
+            uint32_t ck = next_cp(s, n, k3, &l1);
+            if (!is_num(ck)) break;
+            k3 += l1, cnt++;
+        }
+        return k3 - i;
+    }
     // 4. ' '?[^\s\p{L}\p{N}]+[\r\n]*
     {
         int j = i;
@@ -320,7 +329,7 @@ int tok_encode(const Tokenizer* t, const char* utf8, uint32_t* out, int max) {
     const uint8_t* s = (const uint8_t*)utf8;
     int n = (int)strlen(utf8), i = 0, count = 0;
     while (i < n && count < max) {
-        int l = pretoken(s, n, i);
+        int l = pretoken(t, s, n, i);
         if (l <= 512) count += bpe(t, s + i, l, out + count, max - count);
         else count += bpe_long(t, s + i, l, out + count, max - count);
         i += l;
