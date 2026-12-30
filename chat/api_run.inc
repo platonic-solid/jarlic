@@ -569,7 +569,8 @@ static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think
             else if (content.p) n = encode_into(api_ids, n, cap, content.p);
             if (use_tmp) sb_free(&txt);
         }
-        if (n < cap) api_ids[n++] = L3_EOT;
+        // an assistant's tool-call message ends with <|eom_id|> (as the model itself ends it), the others with eot
+        if (n < cap) api_ids[n++] = n_calls > 0 ? L3_EOM : L3_EOT;
         *tool_turn = api_role_is(role, "tool") ? 1 : 0;
         sb_free(&content);
         sb_free(&calls);
