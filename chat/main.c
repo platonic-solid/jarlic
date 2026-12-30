@@ -45,6 +45,14 @@
 #define IM_END eng.im_end
 #define THINK 248068u           // Qwen3.5 <think> and </think>: an empty block = answer without thinking
 #define THINK_END 248069u
+// Jarlic: Llama 3.x chat template tokens (its tokenizer's special ids)
+#define L3_BOS 128000u      // <|begin_of_text|>
+#define L3_HDR 128006u      // <|start_header_id|>
+#define L3_HDR_END 128007u  // <|end_header_id|>
+#define L3_EOM 128008u      // <|eom_id|> (the end of a tool-call message)
+#define L3_EOT 128009u      // <|eot_id|>
+#define REPLY_END(t) (eng.llama ? ((t) == L3_EOT || (t) == L3_EOM || (t) == eng.eos || (t) == eng.eos2) \
+                                : ((t) == IM_END || (t) == eng.eos2))
 #define MODEL_NAME (eng.t27 ? "Ternary Bonsai 2.5 27B" : eng.llama ? "Llama-3.2-3B" \
                     : eng.qwen35 ? (eng.hidden >= 4096 ? "Qwen3.5-9B" : "Qwen3.5-4B") : "Qwen3-4B")
 // The model in use: the built-in one, or a folder of the models folder (model_choose), whose name is then the model's
@@ -871,6 +879,17 @@ static int system_ids(uint32_t* ids, int max) {
     const char* text = set_prompt == 1 ? own_prompt : set_prompt == 2 ? "" : SYSTEM_PROMPT_TEXT;
     if (!text[0]) return 0;
     int n = 0;
+    if (eng.llama) {   // Jarlic: Llama 3.x chat template
+        ids[n++] = L3_BOS;
+        ids[n++] = L3_HDR;
+        n = encode_into(ids, n, max, "system");
+        ids[n++] = L3_HDR_END;
+        n = encode_into(ids, n, max, "\n\n");
+        n = encode_into(ids, n, max - 8, "Cutting Knowledge Date: December 2023\nToday Date: 30 Dec 2026\n\n");
+        n = encode_into(ids, n, max - 8, text);
+        ids[n++] = L3_EOT;
+        return n;
+    }
     ids[n++] = IM_START;
     n = encode_into(ids, n, max, "system\n");
     n = encode_into(ids, n, max - 8, text);
@@ -1003,16 +1022,33 @@ static void start_turn(const char* user_text) {
         // A reply the user stopped (or that reached a limit) ends in "…". A bare <|im_end|> after half a sentence
         // teaches the model that its replies stop like that, and it then tends to end the next replies too early.
         if (cut_close) n = encode_into(ids, n, max, "\xE2\x80\xA6");
+        if (eng.llama) {
+            ids[n++] = L3_EOT;
+        } else {
+            ids[n++] = IM_END;
+            n = encode_into(ids, n, max, "\n");
+        }
+    }
+    if (eng.llama) {   // Jarlic: Llama 3.x chat template
+        ids[n++] = L3_HDR;
+        n = encode_into(ids, n, max, "user");
+        ids[n++] = L3_HDR_END;
+        n = encode_into(ids, n, max, "\n\n");
+        n = encode_into(ids, n, max - 8, user_text);
+        ids[n++] = L3_EOT;
+        ids[n++] = L3_HDR;
+        n = encode_into(ids, n, max, "assistant");
+        ids[n++] = L3_HDR_END;
+        n = encode_into(ids, n, max, "\n\n");
+    } else {
+        ids[n++] = IM_START;
+        n = encode_into(ids, n, max, "user\n");
+        n = encode_into(ids, n, max - 8, user_text);
         ids[n++] = IM_END;
         n = encode_into(ids, n, max, "\n");
+        ids[n++] = IM_START;
+        n = encode_into(ids, n, max, "assistant\n");
     }
-    ids[n++] = IM_START;
-    n = encode_into(ids, n, max, "user\n");
-    n = encode_into(ids, n, max - 8, user_text);
-    ids[n++] = IM_END;
-    n = encode_into(ids, n, max, "\n");
-    ids[n++] = IM_START;
-    n = encode_into(ids, n, max, "assistant\n");
     int head = n;   // thinking: the prompt up to here, then the state is saved, then <think>\n
     if (think) {
         ids[n++] = THINK;
@@ -1404,8 +1440,8 @@ static void generate_one(void) {
         think_one();
         return;
     }
-    if (next_token == IM_END || next_token == eng.eos2 || reply_tokens >= MAX_REPLY || pos >= (int)eng.ctx_limit - 1) {
-        finish_turn(next_token == IM_END || next_token == eng.eos2);
+    if (REPLY_END(next_token) || reply_tokens >= MAX_REPLY || pos >= (int)eng.ctx_limit - 1) {
+        finish_turn(REPLY_END(next_token));
         return;
     }
     reply_token(next_token);
