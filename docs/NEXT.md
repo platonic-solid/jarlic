@@ -99,3 +99,50 @@ Build the C ones with `zig cc` (Linux) - see each file's header. `pc/export_kern
 `llama_port/README.md` is the build recipe (OpenOrbis + Zig 0.14.1; kernels 0.13.0). Don't put LAN details in
 the repo. Gemma 4 E4B is Apache 2.0 (google/gemma-4-E4B-it) — add its notice when the clove ships; the tokenizer
 files come from that HF repo.
+
+## Session wrap (evening of 2026-12-30) — state and what is left
+
+Done & pushed: **d82b7f7** (pkg uploaded to the console: `/data/pkg/Jarlic-Gemma-test.pkg`, 105 MB):
+- **Dictation crash CE-34878-0 fixed**: `parakeet.cl` + `nemotron.cl` are included in `gemma4.cl` and `llama.cl`
+  (the dictation kernels were only in the 9B's kernels.bin; the ASR code looked them up in the clove's file ->
+  NULL kernel -> crash at the first transcript). `asr_init` now checks the kernels and turns dictation off (log line)
+  if a file lacks them. Llama clove kernels rebuilt too (assets_llama, _1b, _8b: 49 kernels). **Not yet re-tested on
+  the console** (reinstall the new pkg, log in with Type (X) -> dictation).
+- **Loading screen**: `assets/splash.bin` = docs/brand/loading/initialize-dark.gif played once, then
+  `assets/loading.bin` = loading-dark.gif looped in `draw_loading` (640x360 at y=190; brand block only as fallback).
+  `pc/export_jarlic_brand.py` builds both from docs/brand (+ `--sys` for icon0/pic1).
+- **Brand**: `assets/logo.bin` (PIMG, 3 images): 64px favicon-dark (header icon + note avatar, text kept),
+  168px jar icon (`icon-dark-transparent`, empty chat page + loading fallback), 440x72 "Jarlic LLM" dark wordmark
+  (under the jar on the empty page and in brand_block; drawn "Jarlic" letters only if logo.bin is old).
+- **Performance page descriptions**: 2-line wrapped descs in `draw_settings_page`; the three options now explain
+  themselves (prompt batches, TurboQuant = Qwen3.5 only, 8-token SWAR = Qwen3.5 only, 8 tokens per weight read, off
+  = 4), all 11 languages. Note: the new CJK strings may lack glyphs in the bundled fonts (export_chat reads
+  ui_strings.inc for glyph sets; fonts not rebuilt).
+
+Not done (next session):
+1. **API settings + change model** (asked): plan:
+   - `ApiJob` gets a kind (chat / settings GET / settings POST): `api.c` routes `GET|POST /v1/settings` to the job
+     queue; `api_job` (api_run.inc) answers GET with a JSON of the current settings (model, context, theme, lang,
+     asr, prompt mode, think, pf/tq/lotes toggles) and POST applies fields (theme live via theme_set+settings_save,
+     prompt/think live, toggles via toggle_flip, lang needs restart) and replies the new JSON + restart_required.
+   - **The bulb** (one pkg with several cloves): `build_chat.py --bulb` ("Jarlic bulb test", PSAI00015?): assets +
+     `assets/cloves/<name>/{kernels.bin,model.idx,tokenizer.bin,...}` (qwen3.5-9b from assets_9b + assets
+     tokenizer/mtp/rows_extra/kernels64; gemma-4-e4b; llama-3.2-3b; llama-3.2-1b; llama-3.1-8b) + `cloves.txt`
+     (name<TAB>title). main.c: read manifest + `/data/garlic_clove.txt`, eng_assets = clove dir, tokenizer from the
+     clove dir (put tokenizer.bin in every clove), skip model_choose; ASR/T3/S3G stay from ASSETS (engine gets
+     ASSETS for asr; check voice_load dir = ASSETS). Settings > Performance model row becomes a picker (page_menu)
+     writing the clove file and restarting via sceSystemServiceLoadExec("/app0/eboot.bin", NULL) (+ DUAL_API_FILE
+     if the API was on, ext_try_end/ext_block_close first — same as dual_exec). api.c: api_set_cloves(list, cur):
+     /v1/models lists all, a chat "model" naming another clove answers 503 model_loading and sets a switch flag the
+     main loop acts on (like dual_switch_api).
+2. **Llama checkpoints moved to Dell (unfinished)**: `~/garlic/models/llama/` on Dell has Llama-3.2-3B (6.1G),
+   Llama-3.2-3B-Instruct (6.1G), Llama-3.1-8B-Instruct ~14G of ~15G, Llama-3.2-1B-Instruct partial. The GGUF was
+   deleted there (weights already converted). On the laptop `models/` still has everything; finish the rsync
+   (`rsync -a --partial <dir>/ dell:~/garlic/models/llama/<dir>/`), verify sizes, then delete locally:
+   Llama-3.1-8B-Instruct, Llama-3.2-1B-Instruct, Llama-3.2-3B-Instruct, the HF files + converted outputs of
+   Llama-3.2-3B (keep nothing locally: scripts' MODEL_DIR defaults are just defaults; point `--model-dir` at Dell),
+   and the converted-only dirs models/llama-3.2-1b + models/llama-3.1-8b (weights are in /data on the console and
+   regenerable). Frees ~37 GB on the laptop.
+3. Console test after reinstall: dictation (Parakeet) in the Gemma app; loading gifs; new wordmark/favicon; the
+   Performance page 2-line texts; re-test API chat + tools (kernel files changed with ASR additions).
+
