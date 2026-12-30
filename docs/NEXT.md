@@ -51,7 +51,17 @@ Build the C ones with `zig cc` (Linux) - see each file's header. `pc/export_kern
 
 ## Pending decisions (the next work)
 
-1. **The "hero" 8/9B clove.** Options discussed:
+1. **Gemma 4 clove — decided: E4B** (2026-12-30). Gemma 4 12B Unified (what Gemini suggested) does not fit a base
+   PS4 at 4/3-bit (11.95 B params → q4i 6387 MiB, q3i 4968 MiB; Unsloth's UD-IQ2_M is 4018 MiB but needs our own
+   2.5-bit format). E4B (7.52 B text params, Apache 2.0) fits like the 9B and shares the whole architecture with
+   E2B and 12B Unified. **Read `docs/gemma4/NOTES.md`**: architecture (hybrid sliding-512 / full layers with
+   different head dims, p-RoPE, q/k/v norms, KV sharing, PLE tables, GeGLU, softcap), GGUF tensor map,
+   budget, and what is done: `pc/gemma4_ref.py` (NumPy reference, answered "The capital of France is **Paris**."),
+   `pc/budget_gemma4.py`, `pc/convert_gemma4.py` (PMG4 index + 4005 MiB weights, verified; built on Dell:
+   `models/gemma-4-e4b/`, `chat/assets_gemma4/model.idx`, bf16 GGUF at `~/garlic/models/gemma4/`). Next: tokenizer
+   Gemma mode + export, `shaders/gemma4.cl`, engine path (`e->gemma4`), template/API, `build_chat.py --gemma4`.
+
+   Earlier options, for reference:
    - Qwen3.5-9B (upstream, complete: 64K ctx via TurboQuant 4-bit cache, MTP speculative decode 41-49 tok/s, tools,
      Python runner, voice in/out) - the only feature-complete clove today.
    - **Gemma 2 9B**: new engine path (alternating sliding-window-4096 / global attention, head_dim 256, GeGLU,
@@ -66,10 +76,12 @@ Build the C ones with `zig cc` (Linux) - see each file's header. `pc/export_kern
 3. **UI/options** (cheap to add): `chat/settings.inc` pages are `SetRow[]` tables + `page_run()`, persisted in
    `/data/garlic_settings.txt`. Candidate "Performance" page: prompt batching (`garlic_pf.txt`), 8-token SWAR
    (`garlic_lotes.txt`), fixed table vs timed (`garlic_swar.txt`), TurboQuant (`garlic_tq.txt`), park files.
-4. Suggested GitHub header text: see the session's message (Jarlic LLM - "Garlic LLM, unbundled...").
+4. GitHub header: **done** (99e1087) — `docs/jarlic/jarlic-llm-banner.png` at the top of README ("Jarlic LLM /
+   Garlic LLM, unbundled. Run Llama 3.x + Qwen3.5 on the PS4's GPU." + GPLv3 fork credit line, Built with Llama).
 
 ## Git / licence notes
 
 `NOTICE`, `CREDITS.md`, `LICENSE` kept; `LLAMA-NOTICE.md` for Meta's tokenizer files ("Built with Llama").
 `llama_port/README.md` is the build recipe (OpenOrbis + Zig 0.14.1; kernels 0.13.0). Don't put LAN details in
-the repo.
+the repo. Gemma 4 E4B is Apache 2.0 (google/gemma-4-E4B-it) — add its notice when the clove ships; the tokenizer
+files come from that HF repo.

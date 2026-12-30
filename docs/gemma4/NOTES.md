@@ -1,0 +1,114 @@
+# Gemma 4 E4B clove — architecture notes and plan
+
+Decision (2026-12-30): the next clove after the Llama family is **Gemma 4 E4B** (`google/gemma-4-E4B-it`,
+Apache 2.0, released 2026-03). Gemma 4 12B Unified does not fit a base PS4 at 4/3-bit (11.95B params: q4i 6387 MiB,
+q3i 4968 MiB against ~5000 MiB); Unsloth's UD-IQ2_M (4.21 GB / 4018 MiB) would fit only with our own 2.5-bit
+format. E4B at q4i fits like the 9B (~4005 MiB of weights → ~4240 MiB at 8K, 4369 at 16K) and shares the whole
+architecture with E2B and 12B Unified, so the engine path serves the family.
+
+## Sources
+
+- HF `google/gemma-4-E4B-it`: `config.json`, `tokenizer.json` (262 144 tokens, 514 653 merges), `chat_template.jinja`,
+  `tokenizer_config.json` (fetched into `models/gemma-4-E4B/`, ignored by git).
+- Weights for conversion: `unsloth/gemma-4-E4B-it-GGUF` → `gemma-4-E4B-it-BF16.gguf` (15 053 097 856 B, text-only,
+  720 tensors, 7.518 B params), on Dell at `~/garlic/models/gemma4/`. Audio/vision projections are a separate
+  `mmproj` (skipped for a text-only clove). Google's QAT `q4_0` GGUF is 5.15 GB (doesn't fit); Unsloth's QAT
+  `UD-Q4_K_XL` is 4.22 GB — a fallback source if bf16-derived q4i quality disappoints.
+- Reference code: transformers `modeling_gemma4.py` (Gemma4TextModel / Gemma4TextAttention / Gemma4TextDecoderLayer
+  / Gemma4TextRotaryEmbedding) + `modeling_rope_utils.py` (`_compute_proportional_rope_parameters`).
+
+## Architecture (text-only, from config.json + GGUF metadata)
+
+- 42 layers, hidden 2560, inter 10240, vocab 262 144 (tied: lm_head = token_embd), 8 q heads, 2 KV heads,
+  eps 1e-6, `final_logit_softcapping` 30, context 131 072, sliding window 512.
+- **Hybrid layers**: full attention at 5, 11, 17, 23, 29, 35, 41 (rest sliding).
+  - sliding: head_dim 256, RoPE over all 256 dims (rotate_half pairs (i, i+128)), theta 10 000.
+  - full: head_dim 512, **proportional RoPE** (p-RoPE): only 64 of the 256 pairs rotate (dims 0..63 & 256..319),
+    inv_freq[i] = 1e6^(-2i/512) for i < 64, 0 after (cos = 1, sin = 0); 192 pairs untouched. GGUF's
+    `rope_freqs.weight` (256,) is the mask: 64 × 1.0 then 192 × 1e30.
+- **Attention** (Gemma4TextAttention): scaling = **1.0** (no 1/sqrt(d)); q → per-head RMSNorm (`attn_q_norm`, weight
+  [head_dim]) → RoPE; k → `attn_k_norm` → RoPE; v → RMSNorm **without weight** (`v_norm`); GQA 4:1
+  (8/2). sliding mask: positions pos-511..pos; full: 0..pos.
+- **KV sharing** (`num_kv_shared_layers` 18): layers 24..41 are consumers — no k_proj/v_proj/k_norm/v_norm (the GGUF
+  still carries tensors, skip them). Producer ("store") layers: **22** (sliding) and **23** (full). A consumer
+  reuses its producer's K/V (post-norm, post-RoPE) for every position; sliding consumers still mask to the window,
+  so the producer 22 only needs a 512 ring; producer 23 (full) needs the whole context.
+- **Decoder layer** (Gemma4TextDecoderLayer), sandwich norms (plain weight, not 1+w):
+  `h = rmsnorm(x, attn_norm); o = rmsnorm(o_proj(attn(h)), post_attention_norm); x += o;`
+  `h = rmsnorm(x, ffn_norm); m = rmsnorm(down(GeGLU(gate(h), up(h))), post_ffw_norm); x += m;`
+  GeGLU = `gelu_pytorch_tanh(g) * u`, gelu_tanh(x) = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))).
+- **Per-Layer Embeddings (PLE)** (Gemma 4 keeps Gemma 3n's):
+  `idn = per_layer_token_embd[tok] * 16` (sqrt(256)); `ctx = rmsnorm_256(per_layer_model_proj(embed) / sqrt(2560))`;
+  `ple = (ctx + idn) / sqrt(2)` reshaped [42][256] (embed = token_embd[tok] * bf16(sqrt(2560)) = 50.5 here; the
+  model's embed_scale buffer is bf16).
+  In each layer after the FFN: `p = rmsnorm(proj(gelu_tanh(inp_gate(x)) * ple[i]), post_norm); x += p;` then
+  `x *= layer_scalar[i]` (layer_output_scale, 1 float a layer).
+- Final: `x = rmsnorm(x, output_norm); logits = token_embd @ x; logits = 30 tanh(logits / 30)`.
+
+### GGUF tensor names (llama.cpp) ↔ HF module
+
+| GGUF | HF | shape [out, in] |
+|---|---|---|
+| `token_embd.weight` | `embed_tokens` (also lm_head) | [262144, 2560] |
+| `per_layer_token_embd.weight` | `embed_tokens_per_layer` | [262144, 10752] (42×256) — PLE table, 2.82 B params |
+| `per_layer_model_proj.weight` | `per_layer_model_projection` | [10752, 2560] |
+| `per_layer_proj_norm.weight` | `per_layer_projection_norm` | [256] |
+| `output_norm.weight` | `norm` | [2560] |
+| `blk.N.attn_norm` | `input_layernorm` | [2560] |
+| `blk.N.post_attention_norm` | `post_attention_layernorm` | [2560] |
+| `blk.N.ffn_norm` | `pre_feedforward_layernorm` | [2560] |
+| `blk.N.post_ffw_norm` | `post_feedforward_layernorm` | [2560] |
+| `blk.N.post_norm` | `post_per_layer_input_norm` | [2560] |
+| `blk.N.layer_output_scale` | `layer_scalar` | [1] |
+| `blk.N.attn_q` / `attn_q_norm` | `q_proj` / `q_norm` | [2048 or 4096, 2560] / [256 or 512] |
+| `blk.N.attn_k` / `attn_k_norm` | `k_proj` / `k_norm` | [512 or 1024, 2560] / [256 or 512] |
+| `blk.N.attn_v` | `v_proj` (+ weightless v_norm) | [512 or 1024, 2560] |
+| `blk.N.attn_output` | `o_proj` | [2560, 2048 or 4096] |
+| `blk.N.ffn_gate` / `ffn_up` / `ffn_down` | MLP | [10240, 2560] / [10240, 2560] / [2560, 10240] |
+| `blk.N.inp_gate` | `per_layer_input_gate` | [256, 2560] |
+| `blk.N.proj` | `per_layer_projection` | [2560, 256] |
+
+## Verified so far
+
+- `pc/gemma4_ref.py` (NumPy, q4 weights, GGUF reader; `--qc=DIR` keeps the quantized matrices as .npy): the
+  chat-template prompt ids `2,105,2364,107,3689,563,506,5279,529,7001,236881,106,107,105,4368,107`
+  ("<bos><|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\n") give greedy
+  `818, 5279, 529, 7001, 563, 5213, 50429, 84750, 106` = **"The capital of France is **Paris**.<turn|>"** — a
+  correct answer, so the forward matches the model's intent (RoPE p-RoPE, KV sharing, PLE, gelu, softcap).
+  ~7 s a token in pure NumPy on 4 cores (q4 matmuls with dequantize per chunk); quantization of 4.7 B params
+  ~6 min the first time.
+- `pc/budget_gemma4.py` (q4i weights, fp16 KV): weights 4005 MiB (ffn 1772, PLE table 1512, embed 360, attn q/o
+  276, PLE proj 44, attn k/v 39, norms 2), KV sliding ring 20, KV full layers 128 @8K, RoPE 24, workspace ~64 →
+  **4241 MiB @8K**, 4369 @16K, 4625 @32K (ceiling 4654 with 448 MiB flexible, 5006 thin).
+  PLE table at q3i saves 394 MiB; TQ 4-bit KV on the 4 full layers makes their 128 MiB → ~32 MiB.
+- `pc/convert_gemma4.py` (Dell: 165 s, 3.2 GB RSS): writes `models/gemma-4-e4b/gemma-4-e4b-q4i.bin`
+  (4 199 881 216 B = 4005.3 MiB, 665 records) and `chat/assets_gemma4/model.idx` (PMG4, 24 196 B; sliding mask
+  0x1f7df7df7df, producers s=22 f=23); `--check` re-reads embed, q/k/v, gate/up/down, inp_gate, proj, ple_model_proj
+  and the norms and confirms they are quantize_q4 of the BF16 GGUF.
+
+## Plan (next steps)
+
+1. `pc/convert_gemma4.py`: BF16 GGUF → `/data/gemma-4-e4b-q4i.bin` + `chat/assets_gemma4/model.idx` (new magic
+   `PMG4`): 192-byte base header + extension (sliding mask, ple_dim, softcap, window, embed scale, producer
+   layers) then 36-byte records. Weights: matrices q4i (fmt 3), PLE table **q4row** (fmt 4: contiguous row, 6048 B
+   a token, one lookup per token), norms/scale f32 (fmt 0). Layout draft: embed, final_norm, ple_table, ple_proj,
+   ple_norm; then per layer: 5 norms + layer_scale (f32), q, q_norm, o, ffn(gate, up, down), inp_gate, proj; plus
+   k, k_norm, v only on non-consumer layers.
+2. `pc/export_tokenizer_gemma.py` + Gemma mode in `chat/tokenizer.c`: space → `▁`, BPE over the whole text with
+   byte fallback (`<0xXX>` = ids 238..493), no Qwen/Llama pre-token regex; same PTOK container (262144 vocab,
+   514653 merges → hash table ~4 MB).
+3. `shaders/gemma4.cl` (+ `pc/export_kernels_gemma4.py`): common.h + attn.h included twice (sliding HEAD_DIM 256
+   with a 512 ring + window mask; full HEAD_DIM 512 with p-RoPE baked into the rope table); new kernels:
+   q/k norm per head + v norm, GeGLU (and rows variant for prefill), PLE row lookup (q4row), ple gate/proj rows,
+   layer-scalar mul, logit softcap (for sampling), rmsnorm rows.
+   The 27B path already has sliding-window machinery (`attn_long.h`, `win_ring`, `win_layers` in engine_t27) to
+   look at for the ring mask.
+4. Engine (`chat/engine.c`, `engine.h`, `engine_index.inc`): `e->gemma4`, `PMG4` parse, decode step branch (q/k/v
+   norms → RoPE per type → producer/consumer cache → attention → sandwich norms → GeGLU → PLE residual →
+   layer scalar), prefill branch (mm_q4i_rows for the same matrices + gelu_mul_rows + ple rows), logits softcap
+   before sample; KV layout: 20 sliding rings (512) + 4 full caches (max_seq); consumers nothing.
+5. Chat template + API: `<bos><|turn>user\n...<turn|>\n<|turn>model\n`; no thinking unless turned on
+   (`<|think|>` in a system turn, `<|channel>thought\n...<channel|>`); tools `<|tool_call>call:NAME{k:v,...}<tool_call|>`
+   with `<|"|>` quoting, responses `<|tool_response>...<tool_response|>`; report "Gemma-4-E4B".
+6. Build: `build_chat.py --gemma4` → `chat/assets_gemma4`, title "Jarlic Gemma test", pkg PSAI00013; staged file
+   `/data/gemma-4-e4b-q4i.bin`.
