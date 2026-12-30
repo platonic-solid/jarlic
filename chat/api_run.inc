@@ -462,7 +462,8 @@ static int api_l3_calls_text(const JNode* pool, int msg, Sb* out) {
         json_str_sb(pool, nm, out);
         sb_str(out, ", \"parameters\": ");
         int args = json_get(pool, fn, "arguments");
-        if (args >= 0 && pool[args].type == J_STR) sb_add(out, pool[args].s, pool[args].slen);
+        // the template's `arguments | tojson`: a string (OpenAI's form) as a JSON string literal, an object as itself
+        if (args >= 0 && pool[args].type == J_STR) json_str_sb(pool, args, out);
         else if (args >= 0 && pool[args].type != J_NULL) json_write(pool, args, out);
         else sb_str(out, "{}");
         sb_str(out, "}");
@@ -576,7 +577,7 @@ static int api_prompt_llama(const JNode* pool, const ChatRequest* cr, int* think
             if (use_tmp) sb_free(&txt);
         }
         // an assistant's tool-call message ends with <|eom_id|> (as the model itself ends it), the others with eot
-        if (n < cap) api_ids[n++] = n_calls > 0 ? L3_EOM : L3_EOT;
+        if (n < cap) api_ids[n++] = L3_EOT;   // (the template writes <|eot_id|> after a tool call's message too)
         *tool_turn = api_role_is(role, "tool") ? 1 : 0;
         sb_free(&content);
         sb_free(&calls);
