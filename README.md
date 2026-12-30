@@ -1,8 +1,6 @@
 <p align="center">
-  <img src="docs/jarlic/jarlic-llm-outline.png" alt="Jarlic LLM" width="260" />
+  <img src="docs/jarlic/jarlic-llm-banner.png" alt="Jarlic LLM — Garlic LLM, unbundled. Run Llama 3.x + Qwen3.5 on the PS4's GPU. A GPLv3 fork of Garlic LLM by Leonardo Alegría, independently maintained by platonic-solid · Built with Llama" width="760" />
 </p>
-
-<h1 align="center">Jarlic</h1>
 
 <p align="center">
   <strong>A fork of Garlic LLM that adds a Llama-family model path to the PS4 engine.</strong>
